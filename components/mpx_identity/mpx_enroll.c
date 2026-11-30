@@ -24,6 +24,20 @@ static const char *TAG = "mpx_enroll";
 static const char *const kNvsNamespace = "mpx_id";
 static const char *const kNvsActivated = "activated";
 static const char *const kNvsBlob = "seal";
+static const char *const kNvsServer = "act_srv";
+
+/* Activation is per cloud. The flag alone survived a firmware update that
+ * moved the robot to another server (HK -> US), so the new server never heard
+ * of the robot and refused its chat token. The server it was activated with is
+ * stored next to the flag, and a different one means "announce again". */
+#define MPX_ENROLL_STR2(x) #x
+#define MPX_ENROLL_STR(x) MPX_ENROLL_STR2(x)
+#if defined(CONFIG_APP_CHAT_SERVER_IP) && defined(CONFIG_APP_CHAT_SERVER_PORT)
+static const char *const kEnrollServer =
+    CONFIG_APP_CHAT_SERVER_IP ":" MPX_ENROLL_STR(CONFIG_APP_CHAT_SERVER_PORT);
+#else
+static const char *const kEnrollServer = "";
+#endif
 
 /* blobs are 392 bytes; hex doubles that, plus the JSON around it. */
 #define ENROLL_BODY_MAX (2 * MPX_SEAL_BLOB_LEN + 256)
@@ -67,8 +81,13 @@ bool mpx_enroll_activated(void)
         return false;
     }
     (void)nvs_get_u8(handle, kNvsActivated, &value);
+    char server[96] = {0};
+    size_t len = sizeof server;
+    const bool have_server = nvs_get_str(handle, kNvsServer, server, &len) == ESP_OK;
     nvs_close(handle);
-    return value != 0;
+    /* A unit activated before the server was recorded announces itself once
+     * more; a cloud that already holds it answers 409, which counts as done. */
+    return value != 0 && have_server && strcmp(server, kEnrollServer) == 0;
 }
 
 esp_err_t mpx_enroll_set_activated(bool activated)
@@ -78,7 +97,14 @@ esp_err_t mpx_enroll_set_activated(bool activated)
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &handle) != ESP_OK) {
         return ESP_FAIL;
     }
-    const esp_err_t err = nvs_set_u8(handle, kNvsActivated, activated ? 1u : 0u);
+    esp_err_t err = nvs_set_u8(handle, kNvsActivated, activated ? 1u : 0u);
+    if (err == ESP_OK) {
+        err = activated ? nvs_set_str(handle, kNvsServer, kEnrollServer)
+                        : nvs_erase_key(handle, kNvsServer);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        }
+    }
     if (err == ESP_OK) {
         (void)nvs_commit(handle);
     }

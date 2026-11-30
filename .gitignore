@@ -21,6 +21,7 @@
 # Build artifacts and directories
 **/build/
 build/
+build_sku2/
 *.o
 *.a
 *.out

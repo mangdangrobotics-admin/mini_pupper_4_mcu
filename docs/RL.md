@@ -29,7 +29,7 @@ likewise refused while a policy owns the robot. After a run, the ordinary
 gait and voice service resume.
 
 All policy choices are under `idf.py menuconfig` → *MPX Dog App
-Configuration*. `APP_POLICY_ROBOT` is `sku2` in the committed defaults.
+Configuration*. `APP_POLICY_ROBOT` is `sku1` in the committed defaults (see the README for an SKU2 build).
 Unattended automatic get-up is deliberately **off** by default; enable
 `APP_POLICY_AUTO_RIGHT` or use the page's switch only after supervised tests.
 
