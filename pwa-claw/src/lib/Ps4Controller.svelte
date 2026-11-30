@@ -1,12 +1,19 @@
 <script>
   import { PS4_DEADZONE, ps4PoseAngles, ps4TurnRate } from "./ps4Control.js";
+  import { isSkillMove, runActionMove } from "./skillActions.js";
 
   /**
    * Mini Pupper's PS4 layout: L1 power, R1 Pose/Trot, left stick walks in
    * Trot, right stick turns in Trot and aims yaw/pitch in Pose. The D-pad
-   * handles height/roll; only the blue pentagon action sends a command (Jump).
+   * handles height/roll. The four face buttons run the moves set in the
+   * button editor (the same slots as the Haris pad); unset, only X does
+   * something (Jump), and Triangle / Circle / Square do nothing.
+   *
+   * @prop assignments   slot id -> move id (from ActionAssignment)
+   * @prop catalog       every move the app knows [{ id, label, category, runName?, filePath? }]
+   * @prop onEdit        () => void: open the button editor
    */
-  let { online = true, wide = false, rotated = false, onExitWide } = $props();
+  let { online = true, wide = false, rotated = false, onExitWide, assignments = {}, catalog = [], onEdit } = $props();
 
   const makeStick = () => ({ nx: 0, ny: 0, dx: 0, dy: 0, active: false, pointerId: null, cx: 0, cy: 0, r: 0 });
   let move = $state(makeStick());
@@ -194,7 +201,42 @@
     if (!attitudeTimer) attitudeSend();
   }
 
-  // ── D-pad and face buttons; only Jump has a robot action ─────
+  // ── Face buttons: the moves from the button editor ──────────
+  // Which gaits keep running until stopped (released with "none"); one-shot
+  // moves end by themselves. Same source as the Haris pad.
+  let continuousGaits = null;
+  fetch("/v1/robot/moves")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((j) => {
+      if (j && Array.isArray(j.moves))
+        continuousGaits = new Set(j.moves.filter((m) => m.continuous).map((m) => m.name));
+    })
+    .catch(() => {});
+  const FACE_DEFAULT = { "action-bottom": "jump" };   // unset: X = Jump, the others nothing
+  const faceMoveId = (id) => assignments[id] || FACE_DEFAULT[id] || null;
+  const isFace = (id) => FACE_BUTTONS.some((b) => b.id === id);
+  let faceGait = {};   // button -> the gait it started, to stop it on release
+  function faceLabel(button) {
+    const moveId = faceMoveId(button.id);
+    if (!moveId) return `${button.name} (no action)`;
+    const meta = catalog.find((a) => a.id === moveId);
+    return `${button.name}: ${meta?.label ?? moveId}`;
+  }
+  function runFace(id) {
+    const moveId = faceMoveId(id);
+    if (!moveId) return;
+    const action = catalog.find((a) => a.id === moveId);   // ("move" is the left stick)
+    if (isSkillMove(action)) { runActionMove(action).catch(() => {}); return; }
+    faceGait[id] = moveId;
+    sendGait(moveId);
+  }
+  function releaseFace(id) {
+    const gait = faceGait[id];
+    delete faceGait[id];
+    if (gait && continuousGaits?.has(gait)) sendGait("none");
+  }
+
+  // ── D-pad ───────────────────────────────────────────────────
   const BODY_ROLL = { "dpad-left": -15, "dpad-right": 15 };
   const HEIGHT_GAIT = { "dpad-up": "heightup", "dpad-down": "heightdown" };
   function press(id) {
@@ -202,7 +244,7 @@
     pressed = new Set(pressed).add(id);
     if (id in BODY_ROLL) sendAttitude(BODY_ROLL[id], 0, 0);
     else if (id in HEIGHT_GAIT) sendGait(HEIGHT_GAIT[id]);
-    else if (id === "jump") sendGait("jump");
+    else if (isFace(id)) runFace(id);
     if (navigator.vibrate) { try { navigator.vibrate(8); } catch {} }
   }
   function release(id) {
@@ -210,6 +252,7 @@
     const next = new Set(pressed); next.delete(id); pressed = next;
     if (id in BODY_ROLL) sendAttitude(0, 0, 0);
     else if (id in HEIGHT_GAIT) sendGait("none");
+    else if (isFace(id)) releaseFace(id);
   }
 
   // ── L1 power and R1 mode ────────────────────────────────────
@@ -276,11 +319,12 @@
     { id: "dpad-right", pos: "right", label: "Roll body right", path: "M18 12L8 5v14z" },
     { id: "dpad-down", pos: "down", label: "Body down", path: "M12 18L5 8h14z" },
   ];
+  // Ids are the button editor's slots (ActionAssignment), shared with the Haris pad.
   const FACE_BUTTONS = [
-    { id: "triangle", pos: "top", label: "Triangle (no action)", tone: "#14907F", shape: "triangle" },
-    { id: "square", pos: "left", label: "Square (no action)", tone: "#C2338A", shape: "square" },
-    { id: "circle", pos: "right", label: "Circle (no action)", tone: "#D83A34", shape: "circle" },
-    { id: "jump", pos: "bottom", label: "Jump", tone: "#2D6BCB", shape: "pentagon" },
+    { id: "action-top", pos: "top", name: "Triangle", tone: "#14907F", shape: "triangle" },
+    { id: "action-left", pos: "left", name: "Square", tone: "#C2338A", shape: "square" },
+    { id: "action-right", pos: "right", name: "Circle", tone: "#D83A34", shape: "circle" },
+    { id: "action-bottom", pos: "bottom", name: "X", tone: "#2D6BCB", shape: "pentagon" },
   ];
 </script>
 
@@ -338,7 +382,7 @@
   <div class="cluster">
     <div class="faces">
       {#each FACE_BUTTONS as button (button.id)}
-        <button type="button" class="fbtn {button.pos}" class:pressed={pressed.has(button.id)} style="--tone: {button.tone}" aria-label={button.label}
+        <button type="button" class="fbtn {button.pos}" class:pressed={pressed.has(button.id)} style="--tone: {button.tone}" aria-label={faceLabel(button)} title={faceLabel(button)}
           onpointerdown={(e) => btnDown(e, button.id)} onpointerup={(e) => btnUp(e, button.id)} onpointercancel={(e) => btnUp(e, button.id)}
           onkeydown={(e) => btnKey(e, button.id)} onkeyup={(e) => btnKey(e, button.id)}>
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -355,11 +399,18 @@
 {/snippet}
 
 {#snippet tools()}
-  {#if wide && onExitWide}
+  {#if (wide && onExitWide) || onEdit}
     <div class="tools">
-      <button type="button" class="tool" onclick={onExitWide} aria-label="Back to portrait">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
-      </button>
+      {#if wide && onExitWide}
+        <button type="button" class="tool" onclick={onExitWide} aria-label="Back to portrait">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+        </button>
+      {/if}
+      {#if onEdit}
+        <button type="button" class="tool" onclick={onEdit} aria-label="Edit buttons">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>
+        </button>
+      {/if}
     </div>
   {/if}
 {/snippet}

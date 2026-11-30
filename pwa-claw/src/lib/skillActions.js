@@ -189,6 +189,39 @@ export async function runSkill(runName, fetchImpl = globalThis.fetch) {
   return response;
 }
 
+/** A move added from a file ("Add a move from a file"): .wasm/.mpxe run as a
+ * skill, .lua through the Lua VM. Older saved moves have only filePath. */
+export async function runFileAction(action, fetchImpl = globalThis.fetch) {
+  const path = normalizeSkillPath(action?.filePath);
+  if (!path) throw new Error("This move has no file");
+  if (action.fileType === "lua" || /\.lua$/i.test(path)) {
+    const response = await fetchImpl("/v1/lua/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, async: true }),
+    });
+    if (!response.ok) {
+      throw new Error(response.status === 409
+        ? "Another script is running. Stop it first."
+        : `Couldn't start the script (${response.status})`);
+    }
+    return response;
+  }
+  return runSkill(path.replace(/^\/+/, ""), fetchImpl);
+}
+
+/** True for a move that is not a built-in gait: an installed skill or a move
+ * added from a file. Those must not be sent to /v1/robot/gait. */
+export function isSkillMove(action) {
+  return !!action && (action.category === "skill" || action.category === "custom" || !!action.filePath || !!action.runName);
+}
+
+/** Run a skill move (see isSkillMove). */
+export async function runActionMove(action, fetchImpl = globalThis.fetch) {
+  if (action?.filePath) return runFileAction(action, fetchImpl);
+  return runSkill(action?.runName, fetchImpl);
+}
+
 export function skillRunNameFromPaths(paths = []) {
   const path = paths.find((candidate) => /\.(?:wasm|mpxe)$/i.test(candidate));
   return path ? path.replace(/^\/+/, "") : null;

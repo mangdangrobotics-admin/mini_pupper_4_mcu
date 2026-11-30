@@ -343,8 +343,23 @@ esp_err_t claw_llm_http_post_json(const claw_llm_http_json_request_t *request,
             ESP_LOGW(TAG, "HTTP perform aborted: %s", esp_err_to_name(err));
             err = ESP_ERR_INVALID_STATE;
         } else {
-            *out_error_message = dup_printf("HTTP request failed: %s", esp_err_to_name(err));
-            ESP_LOGE(TAG, "HTTP perform failed: %s", esp_err_to_name(err));
+            /* esp_http_client answers a 401/403 that carries no WWW-Authenticate
+             * header by trying to log in itself, finding no method, and returning
+             * ESP_ERR_NOT_SUPPORTED: the real reason (the server refused our key)
+             * would be lost. The status code is already parsed, so report that. */
+            status_code = esp_http_client_get_status_code(client);
+            if (status_code == 401 || status_code == 403) {
+                *out_error_message = dup_printf(
+                    "HTTP %d: the AI server refused the key. With MangDang AI, a robot that "
+                    "has just joined Wi-Fi may not be activated yet: try again in a few "
+                    "seconds. With your own AI account, check the API key.",
+                    status_code);
+                ESP_LOGE(TAG, "HTTP %d from %s: credentials refused", status_code, request->url);
+                err = ESP_FAIL;
+            } else {
+                *out_error_message = dup_printf("HTTP request failed: %s", esp_err_to_name(err));
+                ESP_LOGE(TAG, "HTTP perform failed: %s", esp_err_to_name(err));
+            }
         }
         goto cleanup;
     }

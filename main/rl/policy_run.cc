@@ -64,6 +64,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <sys/stat.h>
+
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -2253,6 +2255,54 @@ const Builtin BUILTINS[] = {
 constexpr int N_BUILTINS = static_cast<int>(sizeof(BUILTINS) / sizeof(BUILTINS[0]));
 int s_builtin_sel = -1;  // prospective default until a load or explicit selection
 
+// The uploaded walk (POST /v1/policy/upload -> MPX_POLICY_CUSTOM_FILE), "custom":
+// index N_BUILTINS in s_builtin_sel, listed after the built-ins while the file is there.
+constexpr int CUSTOM_SEL = N_BUILTINS;
+
+bool custom_present()
+{
+    struct stat st;
+    return stat(MPX_POLICY_CUSTOM_FILE, &st) == 0 && st.st_size > 0;
+}
+
+/* The uploaded file read into its own 16-byte aligned block (PSRAM when it fits; pol_parse reads the floats in
+ * place) and install()ed from there, as a built-in is: checked, placed and self-tested, the current policy kept on
+ * a failure. install() owns the block on success. */
+esp_err_t policy_load_custom(int bits, char *why, int why_len)
+{
+    FILE *f = std::fopen(MPX_POLICY_CUSTOM_FILE, "rb");
+    if (!f) {
+        std::snprintf(why, why_len, "no uploaded policy");
+        return ESP_ERR_NOT_FOUND;
+    }
+    long len = -1;
+    if (std::fseek(f, 0, SEEK_END) == 0) len = std::ftell(f);
+    std::rewind(f);
+    if (len < static_cast<long>(sizeof(mpxp_header_t)) || len > static_cast<long>(MPX_POLICY_CUSTOM_MAX)) {
+        std::fclose(f);
+        std::snprintf(why, why_len, "uploaded policy has a bad size (%ld bytes)", len);
+        return ESP_ERR_INVALID_ARG;
+    }
+    void *p = heap_caps_aligned_alloc(16, static_cast<size_t>(len), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = heap_caps_aligned_alloc(16, static_cast<size_t>(len), MALLOC_CAP_8BIT);
+    if (!p) {
+        std::fclose(f);
+        std::snprintf(why, why_len, "out of memory for the uploaded policy (%ld bytes)", len);
+        return ESP_ERR_NO_MEM;
+    }
+    const size_t got = std::fread(p, 1, static_cast<size_t>(len), f);
+    std::fclose(f);
+    if (got != static_cast<size_t>(len)) {
+        heap_caps_free(p);
+        std::snprintf(why, why_len, "could not read the uploaded policy");
+        return ESP_FAIL;
+    }
+    const esp_err_t e = install(static_cast<const uint8_t *>(p), static_cast<size_t>(len), false, true, bits,
+                                why, why_len);
+    if (e != ESP_OK) heap_caps_free(p);
+    return e;
+}
+
 int default_builtin_index()
 {
     for (int i = 0; i < N_BUILTINS; ++i) {
@@ -2272,6 +2322,7 @@ esp_err_t policy_load_builtin(int bits, char *why, int why_len)
         std::snprintf(why, why_len, "a run is on");
         return ESP_ERR_INVALID_STATE;
     }
+    if (s_builtin_sel == CUSTOM_SEL) return policy_load_custom(bits, why, why_len);
     const Builtin &bi = BUILTINS[s_builtin_sel];
     const size_t len = static_cast<size_t>(bi.end - bi.start);
     bool owned = false;
@@ -3287,16 +3338,19 @@ extern "C" esp_err_t mpx_policy_bench_start(int bits, char *why, int why_len)
 
 extern "C" int mpx_policy_builtin_count(void)
 {
-    return N_BUILTINS;
+    return N_BUILTINS + (custom_present() ? 1 : 0);
 }
 
 extern "C" const char *mpx_policy_builtin_id(int i)
 {
-    return (i >= 0 && i < N_BUILTINS) ? BUILTINS[i].id : nullptr;
+    if (i >= 0 && i < N_BUILTINS) return BUILTINS[i].id;
+    if (i == CUSTOM_SEL && custom_present()) return MPX_POLICY_CUSTOM_ID;
+    return nullptr;
 }
 
 extern "C" const char *mpx_policy_builtin_current(void)
 {
+    if (s_builtin_sel == CUSTOM_SEL) return MPX_POLICY_CUSTOM_ID;
     return BUILTINS[s_builtin_sel >= 0 ? s_builtin_sel : default_builtin_index()].id;
 }
 
@@ -3306,6 +3360,7 @@ extern "C" esp_err_t mpx_policy_select(const char *id, char *why, int why_len)
     int k = -1;
     for (int i = 0; i < N_BUILTINS; ++i)
         if (id && std::strcmp(id, BUILTINS[i].id) == 0) k = i;
+    if (id && std::strcmp(id, MPX_POLICY_CUSTOM_ID) == 0 && custom_present()) k = CUSTOM_SEL;
     if (k < 0) {
         std::snprintf(why, why_len, "no built-in policy '%s'", id ? id : "");
         policy_unlock();

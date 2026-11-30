@@ -461,7 +461,7 @@
   const deg = (v) => (v < 0.01 ? v.toFixed(3) : v.toFixed(2));
 
   // ── The built-in walk policies (main/rl/policies/) ──
-  const POLICY_LABEL = { walk: "Walk · SKU1 v2 · 405 g", terrain: "Terrain · SKU2", sku1: "Walk · SKU1", sku1_terrain: "Terrain · SKU1", sku1_terr11k: "Terrain 2 · SKU1 · 11k", sku1_terr15k: "Terrain 2 · SKU1 · 15k", sku1v2_stairs: "Stairs · SKU1 v2", sku1v2_405_stairs: "Stairs · SKU1 v2 · 405 g", sku1v2_405_walk: "Walk · SKU1 v2 · 405 g", sku1v2_405v2_stairs: "Stairs · SKU1 v2 · v3", sku2_stairs: "Stairs · SKU2", sku1v2_recovery: "Balance + get-up · SKU1" };
+  const POLICY_LABEL = { walk: "Walk · SKU1 v2 · 405 g", terrain: "Terrain · SKU2", sku1: "Walk · SKU1", sku1_terrain: "Terrain · SKU1", sku1_terr11k: "Terrain 2 · SKU1 · 11k", sku1_terr15k: "Terrain 2 · SKU1 · 15k", sku1v2_stairs: "Stairs · SKU1 v2", sku1v2_405_stairs: "Stairs · SKU1 v2 · 405 g", sku1v2_405_walk: "Walk · SKU1 v2 · 405 g", sku1v2_405v2_stairs: "Stairs · SKU1 v2 · v3", sku2_stairs: "Stairs · SKU2", sku1v2_recovery: "Balance + get-up · SKU1", custom: "your uploaded policy" };
   async function selectPolicy(name) {
     if (busy || (st?.loaded && st?.builtin === name)) return;
     busy = true;
@@ -843,6 +843,15 @@
           {/if}
         </section>
       {:else}
+        {#if st.builtins?.includes("custom")}
+          <!-- a walk uploaded with the SDK (mpx rl upload -> POST /v1/policy/upload) -->
+          <section>
+            <h2>Your policy</h2>
+            <button type="button" class="go" disabled={busy} onclick={() => runPreset("custom")}>Start · walk forward {PRESET_SPEED.toFixed(2)} m/s</button>
+            <p class="note">The walk you uploaded{st.builtin === "custom" && st.name ? ` (${st.name})` : ""}, {seconds ? `for ${seconds} s` : "until you press Stop"} (Options below). Start it lifted on a stand the first time.</p>
+          </section>
+        {/if}
+
         {#if st.builtins?.includes(OMNI_WALK)}
           <section>
             <h2>Omni walk</h2>

@@ -3,12 +3,14 @@ import test from "node:test";
 import {
   deleteSkillFiles,
   installMotionSkill,
+  isSkillMove,
   marketplaceSkillType,
   normalizeDeployedSkills,
   prettySkillName,
   reconcileDeployedSkills,
   registryEntryForSkill,
   registryRunName,
+  runActionMove,
   runSkill,
   skillActionId,
   skillActionsFromInstalled,
@@ -234,4 +236,28 @@ test("failed auxiliary deletion leaves the skill file for a complete retry", asy
     /Couldn't delete \/notes.txt/,
   );
   assert.deepEqual(deleted, ["/notes.txt"]);
+});
+
+test("isSkillMove tells skills and file moves from built-in gaits", () => {
+  assert.equal(isSkillMove({ id: "jump", category: "gait" }), false);
+  assert.equal(isSkillMove({ id: "skill:moonwalk", category: "skill", runName: "moonwalk" }), true);
+  assert.equal(isSkillMove({ id: "custom_1", category: "skill", filePath: "/dance.lua" }), true);
+  assert.equal(isSkillMove(undefined), false);
+});
+
+test("runActionMove runs skills, wasm files and Lua files on the right endpoint", async () => {
+  const calls = [];
+  const fetchImpl = async (url, options) => { calls.push([url, JSON.parse(options.body)]); return { ok: true }; };
+  await runActionMove({ category: "skill", runName: "moonwalk" }, fetchImpl);
+  await runActionMove({ category: "skill", filePath: "/skills/hop.mpxe", fileType: "mpxe" }, fetchImpl);
+  await runActionMove({ category: "skill", filePath: "/dance.lua", fileType: "lua" }, fetchImpl);
+  assert.deepEqual(calls, [
+    ["/v1/skills/run", { skill: "moonwalk" }],
+    ["/v1/skills/run", { skill: "skills/hop.mpxe" }],
+    ["/v1/lua/run", { path: "/dance.lua", async: true }],
+  ]);
+  await assert.rejects(
+    runActionMove({ filePath: "/dance.lua" }, async () => ({ ok: false, status: 409 })),
+    /Another script is running/,
+  );
 });

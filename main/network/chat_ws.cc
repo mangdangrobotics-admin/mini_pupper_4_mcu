@@ -1493,10 +1493,11 @@ static void upstream_task(void *arg)
 
         // ── Receive loop (downstream frames) with keepalive ───
         //
-        // We use poll() with a 30-second timeout so we can send
-        // WebSocket ping frames periodically when the connection
-        // is idle.  This prevents intermediate gateways / load
-        // balancers from closing the connection due to inactivity.
+        // poll() wakes up in time to send a WebSocket PING every
+        // KEEPALIVE_PING_MS while the connection is idle.  The
+        // gateway closes a WebSocket that has been quiet for 30 s,
+        // so the first PING must go out well before that: waiting a
+        // full 30 s lost the race and reconnected every 30 s.
         //
         // Additionally, we track wall-clock time since our last
         // PING and send one proactively every ~15 seconds even
@@ -1512,7 +1513,12 @@ static void upstream_task(void *arg)
             pfd.fd = sock;
             pfd.events = POLLIN;
 
-            int poll_ret = poll(&pfd, 1, 30000);   // 30 s timeout
+            constexpr int64_t KEEPALIVE_PING_MS = 15000;
+            int64_t idle_ms = (esp_timer_get_time() - last_ping_us) / 1000;
+            int wait_ms = (int)(KEEPALIVE_PING_MS - idle_ms);
+            if (wait_ms < 0) wait_ms = 0;
+
+            int poll_ret = poll(&pfd, 1, wait_ms);
 
             if (poll_ret < 0) {
                 ESP_LOGW(TAG, "poll() error — connection lost");

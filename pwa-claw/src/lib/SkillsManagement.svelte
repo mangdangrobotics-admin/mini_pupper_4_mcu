@@ -40,20 +40,41 @@
   let tab = $state("web");              // "web" (Agent) | "move" (robot) | "rl" (policies in the firmware)
   let rlOpen = $state(null);            // the RL skill whose sheet is open
   let rlBuiltins = $state(null);        // GET /v1/policy "builtins"; [] = no RL walk, null = not read yet
+  let rlInfo = $state(null);            // the rest of GET /v1/policy (which policy is loaded, its robot)
   async function loadRl() {
     try {
       const r = await fetch("/v1/policy", { cache: "no-store" });
       const j = r.ok ? await r.json() : null;
       rlBuiltins = j && j.available !== false && Array.isArray(j.builtins) ? j.builtins : [];
+      rlInfo = j;
     } catch { rlBuiltins = null; }
   }
   $effect(() => { if (online) loadRl(); });
-  const rlSkills = $derived(RL_SKILLS.filter((r) => rlBuiltins?.includes(r.policy)));
+  // A walk uploaded with the SDK (mpx rl upload -> POST /v1/policy/upload) is the policy "custom".
+  const customRl = (info) => ({
+    id: "rl_custom",
+    policy: "custom",
+    title: "Your uploaded policy",
+    tagline: "Uploaded with the SDK (mpx rl upload)",
+    description:
+      "The walk policy you uploaded with the Mini Pupper 4 SDK. It runs on the robot's own chip at 50 Hz. " +
+      "Start it lifted on a stand the first time.",
+    robot: (info?.builtin === "custom" && info?.robot) || "your robot",
+    modes: ["omni", "forward"],
+    tags: ["custom"],
+    author: "You",
+    price: "Free",
+  });
+  const rlSkills = $derived([
+    ...RL_SKILLS.filter((r) => rlBuiltins?.includes(r.policy)),
+    ...(rlBuiltins?.includes("custom") ? [customRl(rlInfo)] : []),
+  ]);
   let owned = $state([]);               // /v1/marketplace/robot/skills
   let catalog = $state({});             // skill id -> { description }
   let registry = $state([]);            // /v1/skills/registry skills
   let running = $state(null);           // name of the skill running now
   let loading = $state(true);
+  let slow = $state(false);   // still loading after 8 s: say why
   let storeError = $state(false);
   let robotError = $state(false);
   let refreshGeneration = 0;
@@ -81,6 +102,7 @@
   async function refresh({ quiet = false } = {}) {
     const generation = ++refreshGeneration;
     if (!quiet) loading = true;
+    const slowTimer = setTimeout(() => { if (generation === refreshGeneration && loading) slow = true; }, 8000);
     const [ownedRes, catRes, regRes, statRes] = await Promise.allSettled([
       listRobotSkills(),
       listSkills(),
@@ -93,7 +115,9 @@
         return r.json();
       }),
     ]);
+    clearTimeout(slowTimer);
     if (generation !== refreshGeneration) return;
+    slow = false;
 
     storeError = ownedRes.status !== "fulfilled";
     if (ownedRes.status === "fulfilled" && Array.isArray(ownedRes.value)) owned = ownedRes.value;
@@ -325,6 +349,7 @@
           </ul>
         {/if}
       {:else if loading}
+        {#if slow}<p class="note">The MangDang Store is slow to answer: after a quiet period it can take up to a minute. Your robot is fine, the controller and the other pages keep working.</p>{/if}
         {#each [0, 1, 2] as _}<div class="card sk" aria-hidden="true"><span class="sk-ico"></span><span class="sk-line"></span></div>{/each}
       {:else if shown.length === 0}
         <div class="empty">

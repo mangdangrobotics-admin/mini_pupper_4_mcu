@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <cerrno>
+#include <new>
 #include <sys/stat.h>
 #include <dirent.h>
 
@@ -29,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 
 #include "fs/littlefs_manager.h"
@@ -2900,6 +2902,11 @@ static void mpx_cache_invalidate_all()
     xSemaphoreGive(m);
 }
 
+static void mpx_proxy_forward(httpd_req_t *req, const char *method_str, const std::string &target_path,
+                              const std::string &body, bool cacheable);
+static bool mpx_proxy_async(httpd_req_t *req, const char *method_str, const std::string &target_path,
+                            const std::string &body, bool cacheable);
+
 static esp_err_t api_marketplace_proxy(httpd_req_t *req)
 {
     // ── Determine the target Gateway path ─────────────────────
@@ -2975,7 +2982,25 @@ static esp_err_t api_marketplace_proxy(httpd_req_t *req)
         mpx_cache_invalidate_all();
     }
 
-    // ── Forward to Gateway ────────────────────────────────────
+    // ── Forward to Gateway, OFF the HTTP server task ──────────
+    // The server runs every request on one task. The gateway can take 10-150 s
+    // after an idle period (APP_MARKETPLACE_READ_TIMEOUT_S) and a deploy up to
+    // 180 s: done here, that froze the whole app (Home: "Controller
+    // unavailable", Skills/Store: endless placeholders) until it answered.
+    // The request is handed to a proxy worker instead; the server goes on.
+    if (mpx_proxy_async(req, method_str, target_path, body, cacheable)) {
+        return ESP_OK;
+    }
+    mpx_proxy_forward(req, method_str, target_path, body, cacheable);   // no worker: as before
+    return ESP_OK;
+}
+
+/* Proxy one request to the gateway and send the answer on `req` (the server's
+ * request, or an async copy from a proxy worker). */
+static void mpx_proxy_forward(httpd_req_t *req, const char *method_str, const std::string &target_path,
+                              const std::string &body, bool cacheable)
+{
+    const char *uri = req->uri;
     bool ok = false;
     std::string resp_body = gateway_request(method_str, target_path.c_str(), body, ok);
 
@@ -3001,12 +3026,93 @@ static esp_err_t api_marketplace_proxy(httpd_req_t *req)
             httpd_resp_set_type(req, "application/json");
             httpd_resp_send(req, resp_body.c_str(), resp_body.size());
         }
-        return ESP_OK;
+        return;
     }
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp_body.c_str(), resp_body.size());
-    return ESP_OK;
+}
+
+/* ── Marketplace proxy workers ─────────────────────────────────
+ * httpd_req_async_handler_begin() gives a copy of the request that another
+ * task may answer; httpd_req_async_handler_complete() hands the socket back.
+ * MPX_PROXY_WORKERS tasks (stacks in PSRAM: sockets and strings only, no
+ * flash writes) take jobs from a short queue, so the gateway's slowness
+ * costs the app nothing but the store's own pages. gateway_request() still
+ * limits the sockets in flight (MAX_INFLIGHT_GATEWAY). */
+namespace {
+// Every waiting request keeps its browser socket open (max_open_sockets is 12,
+// 3 of them the app's WebSockets): at most 2 + 4 here, so the app's own
+// requests always find a socket.
+constexpr int MPX_PROXY_WORKERS = 2;
+constexpr int MPX_PROXY_QUEUE = 4;
+struct MpxProxyJob {
+    httpd_req_t *req;          // the async copy
+    const char  *method;       // a string literal
+    std::string  target;
+    std::string  body;
+    bool         cacheable;
+};
+QueueHandle_t s_mpx_proxy_q = nullptr;
+}  // namespace
+
+static void mpx_proxy_worker(void *)
+{
+    for (;;) {
+        MpxProxyJob *job = nullptr;
+        if (xQueueReceive(s_mpx_proxy_q, &job, portMAX_DELAY) != pdTRUE || !job) continue;
+        mpx_proxy_forward(job->req, job->method, job->target, job->body, job->cacheable);
+        httpd_req_async_handler_complete(job->req);
+        delete job;
+    }
+}
+
+/* Start the workers once (from the server task, so no race). False: none. */
+static bool mpx_proxy_workers_ready()
+{
+    static bool tried = false;
+    if (s_mpx_proxy_q) return true;
+    if (tried) return false;
+    tried = true;
+    s_mpx_proxy_q = xQueueCreate(MPX_PROXY_QUEUE, sizeof(MpxProxyJob *));
+    if (!s_mpx_proxy_q) return false;
+    int started = 0;
+    for (int i = 0; i < MPX_PROXY_WORKERS; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "mpx_proxy%d", i);
+        if (xTaskCreateWithCaps(mpx_proxy_worker, name, 8192, nullptr, 5, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+            ++started;
+        }
+    }
+    if (started == 0) {
+        ESP_LOGW(TAG, "marketplace proxy workers could not start: proxying on the server task");
+        vQueueDelete(s_mpx_proxy_q);
+        s_mpx_proxy_q = nullptr;
+        return false;
+    }
+    ESP_LOGI(TAG, "marketplace proxy: %d worker(s)", started);
+    return true;
+}
+
+/* Hand the request to a worker. True: the worker answers it (or it was
+ * answered "busy" here); false: answer it on the server task. */
+static bool mpx_proxy_async(httpd_req_t *req, const char *method_str, const std::string &target_path,
+                            const std::string &body, bool cacheable)
+{
+    if (!mpx_proxy_workers_ready()) return false;
+    httpd_req_t *copy = nullptr;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK || !copy) return false;
+    auto *job = new (std::nothrow) MpxProxyJob{ copy, method_str, target_path, body, cacheable };
+    if (!job || xQueueSend(s_mpx_proxy_q, &job, 0) != pdTRUE) {
+        delete job;
+        ESP_LOGW(TAG, "marketplace proxy busy: %s %s refused", method_str, target_path.c_str());
+        httpd_resp_set_status(copy, "503 Service Unavailable");
+        httpd_resp_set_type(copy, "application/json");
+        httpd_resp_sendstr(copy, R"({"error":"the store is busy, try again"})");
+        httpd_req_async_handler_complete(copy);
+    }
+    return true;
 }
 
 /* ── Dead-connection reaper ──────────────────────────────────────
@@ -3138,7 +3244,7 @@ bool start_http_server()
     // marketplace and the PWA catch-all). Keep twelve spare slots: each slot
     // is only a pointer, while one short silently drops the last routes.
     // See the note on register_uri() - this number is load-bearing.
-    config.max_uri_handlers = 116;
+    config.max_uri_handlers = 120;   // +1: POST /v1/policy/upload (http_policy.cc)
     // LWIP has CONFIG_LWIP_MAX_SOCKETS=20. HTTPD reserves 3 internal sockets,
     // so 12 sessions leave 5 for outbound cloud/proxy/DNS clients. The PWA can
     // hold two WebSockets while a browser opens about six HTTP connections;

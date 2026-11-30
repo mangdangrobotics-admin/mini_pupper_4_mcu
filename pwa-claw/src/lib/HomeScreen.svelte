@@ -15,7 +15,7 @@
   import SkillsManagement from "./SkillsManagement.svelte";
   import SettingsPage from "./SettingsPage.svelte";
   import WifiSheet from "./WifiSheet.svelte";
-  import { normalizeDeployedSkills, reconcileDeployedSkills, runSkill, skillActionsFromInstalled } from "./skillActions.js";
+  import { isSkillMove, normalizeDeployedSkills, reconcileDeployedSkills, runActionMove, skillActionsFromInstalled } from "./skillActions.js";
 
   let { network } = $props();
 
@@ -32,19 +32,28 @@
   // Shared by Home and Settings; the robot, not this browser, owns the value.
   let controlScheme = $state(null);
   let controlSchemeReady = $state(false);
-  $effect(() => {
+  // A busy robot can drop one request: try again every 2 s (and whenever the
+  // robot comes back online) instead of leaving the pad "unavailable" until a reload.
+  let schemeLoad = 0;
+  function loadControlScheme(load, tries) {
     fetch("/v1/settings/control-scheme", { cache: "no-store" })
       .then(async (r) => {
         if (!r.ok) throw new Error("load failed");
         const j = await r.json();
         if (j?.scheme !== "PS4" && j?.scheme !== "Haris") throw new Error("invalid scheme");
+        if (load !== schemeLoad) return;
         controlScheme = j.scheme;
         controlSchemeReady = true;
       })
       .catch(() => {
-        controlScheme = null;
-        controlSchemeReady = false;
+        if (load !== schemeLoad) return;
+        if (!controlSchemeReady) controlScheme = null;
+        if (tries > 1) setTimeout(() => { if (load === schemeLoad) loadControlScheme(load, tries - 1); }, 2000);
       });
+  }
+  $effect(() => {
+    online;   // load again when the robot is back
+    loadControlScheme(++schemeLoad, 15);
   });
   async function selectControlScheme(scheme) {
     if (!controlSchemeReady || scheme === controlScheme) return;
@@ -152,11 +161,11 @@
 
   async function runAction(action) {
     if (!action) return;
-    if (action.category !== "skill") return sendGait(action.id);
+    if (!isSkillMove(action)) return sendGait(action.id);
     flash = action.id;
     setTimeout(() => { if (flash === action.id) flash = null; }, 700);
     try {
-      await runSkill(action.runName);
+      await runActionMove(action);   // installed skill, or a move added from a file
     } catch (error) {
       showActionError(error.message || "Couldn't start skill");
     }
@@ -277,6 +286,7 @@
         <ActionAssignment
           assignments={actionAssignments}
           {customActions}
+          skills={skillActions}
           onAddAction={() => (showAddAction = true)}
           onDeleteAction={(id) => { customActions = customActions.filter((c) => c.id !== id); pinnedActions = pinnedActions.filter((x) => x !== id); }}
           onSave={(updated) => (actionAssignments = updated)}
@@ -340,7 +350,7 @@
                   onEdit={() => (showActionAssignment = true)}
                 />
               {:else if controlScheme === "PS4"}
-                <Ps4Controller wide={desktop} {online} />
+                <Ps4Controller wide={desktop} {online} assignments={actionAssignments} catalog={allActions} onEdit={() => (showActionAssignment = true)} />
               {:else}
                 <p class="controller-pending">Controller unavailable — reconnect to the robot.</p>
               {/if}
@@ -443,7 +453,7 @@
             onExitWide={exitWide}
           />
         {:else if controlScheme === "PS4"}
-          <Ps4Controller wide {rotated} {online} onExitWide={exitWide} />
+          <Ps4Controller wide {rotated} {online} assignments={actionAssignments} catalog={allActions} onEdit={() => { exitWide(); showActionAssignment = true; }} onExitWide={exitWide} />
         {:else}
           <p class="controller-pending">Controller unavailable — reconnect to the robot.</p>
         {/if}

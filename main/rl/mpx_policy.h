@@ -240,6 +240,16 @@ esp_err_t mpx_policy_set_weight_bits(int bits, char *why, int why_len);
  * current one stays on a failure.
  */
 int mpx_policy_builtin_count(void);
+
+/**
+ * A walk policy uploaded at run time (POST /v1/policy/upload, the SDK's
+ * `mpx rl upload`): saved as MPX_POLICY_CUSTOM_FILE and listed after the
+ * built-ins as MPX_POLICY_CUSTOM_ID, selected and self-tested like them.
+ * Never the default at boot.
+ */
+#define MPX_POLICY_CUSTOM_ID   "custom"
+#define MPX_POLICY_CUSTOM_FILE "/fs/rl_custom.mpxp"
+#define MPX_POLICY_CUSTOM_MAX  (2u * 1024u * 1024u)
 const char *mpx_policy_builtin_id(int i);
 const char *mpx_policy_builtin_current(void);
 esp_err_t mpx_policy_select(const char *id, char *why, int why_len);

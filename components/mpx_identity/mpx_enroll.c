@@ -206,12 +206,18 @@ esp_err_t mpx_enroll_now(void)
 }
 
 /* Retries are the normal case, not an error: the robot may boot before the
- * access point is up, and a bench unit may have no network at all. The backoff
- * is slow enough to be invisible in a log and quick enough that a customer who
- * just joined Wi-Fi sees activation within a minute. */
+ * access point is up, and a bench unit may have no network at all. The first
+ * minute retries every 5 s: until enrolment succeeds the cloud refuses the
+ * robot's chat token (HTTP 401), so the first chat after boot would fail for up
+ * to 30 s. After that the backoff is slow enough to be invisible in a log. */
+#define ENROLL_FAST_RETRY_MS   5000
+#define ENROLL_FAST_RETRIES    12
+#define ENROLL_SLOW_RETRY_MS   30000
+
 static void enroll_task(void *arg)
 {
     (void)arg;
+    unsigned attempts = 0;
 
     for (;;) {
         if (!mpx_enroll_pending()) {
@@ -222,7 +228,9 @@ static void enroll_task(void *arg)
             vTaskDelete(NULL);
             return;
         }
-        vTaskDelay(pdMS_TO_TICKS(30000));
+        ++attempts;
+        vTaskDelay(pdMS_TO_TICKS(attempts < ENROLL_FAST_RETRIES ? ENROLL_FAST_RETRY_MS
+                                                                : ENROLL_SLOW_RETRY_MS));
     }
 }
 

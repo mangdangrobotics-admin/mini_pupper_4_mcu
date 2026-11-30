@@ -19,6 +19,8 @@
  *                          /v1/policy/bench; "offline": with Wi-Fi off, back on when it is done)
  *                         {"action":"weights","bits":16}  (32, 16 or 8: how the robot runs the network)
  *                         {"action":"policy","name":"terrain"}  (switch built-in walk: "walk" or "terrain")
+ *   POST /v1/policy/upload  a walk policy file (.mpxp) as the raw body (the SDK's `mpx rl upload`): saved to
+ *                         flash, then selected and self-tested as the walk "custom" (idle only)
  *
  * A run started here has a dead-man (DEADMAN_MS): the app sends "cmd" every
  * quarter second while it runs; without it the robot ramps to its stand and
@@ -42,6 +44,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include <cerrno>
 
 #include "cJSON.h"
 #include "esp_log.h"
@@ -622,6 +626,76 @@ esp_err_t policy_post_handler(httpd_req_t *req)
                                "action: run | getup | climb | cmd | keepalive | stop | test | bench | weights | policy");
 }
 
+/* POST /v1/policy/upload: a walk policy (.mpxp, `mpx rl upload`), the raw file as the body.
+ *
+ * Streamed to a temporary file in 4 KB pieces (a walk is ~400 KB), checked for the MPXP magic, moved over
+ * MPX_POLICY_CUSTOM_FILE, then selected as "custom": the same checks, placement and self-test as a built-in, and
+ * the reply is the policy state with the uploaded policy's name and robot. On a refusal the reason comes back and
+ * the policy that was loaded stays. Idle only: never while a run, a get-up or a test is on. */
+esp_err_t policy_upload_handler(httpd_req_t *req)
+{
+    const size_t len = req->content_len;
+    if (len < 64 || len > MPX_POLICY_CUSTOM_MAX) {
+        char why[80];
+        snprintf(why, sizeof(why), "a policy file of 64 B to %u KB, not %u bytes",
+                 static_cast<unsigned>(MPX_POLICY_CUSTOM_MAX / 1024), static_cast<unsigned>(len));
+        return status_reply(req, "400 Bad Request", why);
+    }
+    if (s_offline || mpx_policy_active() || bench_running()) {
+        return status_reply(req, "409 Conflict", "a run or a test is on");
+    }
+    static constexpr const char *PART = MPX_POLICY_CUSTOM_FILE ".part";
+    FILE *f = fopen(PART, "wb");
+    char *buf = static_cast<char *>(malloc(4096));
+    if (!f || !buf) {
+        if (f) fclose(f);
+        free(buf);
+        ESP_LOGE(TAG, "upload: cannot open %s (errno %d)", PART, errno);
+        return status_reply(req, "500 Internal Server Error", "cannot write the policy file");
+    }
+    size_t total = 0;
+    int timeouts = 0;
+    const char *fail = nullptr;
+    while (total < len && !fail) {
+        const size_t want = (len - total) < 4096 ? (len - total) : 4096;
+        const int got = httpd_req_recv(req, buf, want);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
+        if (got <= 0) { fail = "the upload was cut off"; break; }
+        if (total == 0 && (got < 4 || memcmp(buf, "MPXP", 4) != 0)) { fail = "not a .mpxp policy file"; break; }
+        if (fwrite(buf, 1, static_cast<size_t>(got), f) != static_cast<size_t>(got)) {
+            fail = "flash full: the policy file could not be written";
+            break;
+        }
+        total += static_cast<size_t>(got);
+    }
+    fclose(f);
+    free(buf);
+    if (fail) {
+        remove(PART);
+        ESP_LOGW(TAG, "upload refused after %u of %u bytes: %s", static_cast<unsigned>(total),
+                 static_cast<unsigned>(len), fail);
+        return status_reply(req, "400 Bad Request", fail);
+    }
+    remove(MPX_POLICY_CUSTOM_FILE);
+    if (rename(PART, MPX_POLICY_CUSTOM_FILE) != 0) {
+        remove(PART);
+        return status_reply(req, "500 Internal Server Error", "cannot store the policy file");
+    }
+    ESP_LOGI(TAG, "uploaded policy saved: %s (%u bytes)", MPX_POLICY_CUSTOM_FILE, static_cast<unsigned>(total));
+
+    char why[96] = "";
+    if (mpx_policy_select(MPX_POLICY_CUSTOM_ID, why, sizeof(why)) != ESP_OK) {
+        ESP_LOGW(TAG, "uploaded policy refused: %s", why);
+        return status_reply(req, "422 Unprocessable Entity", why);
+    }
+    const esp_err_t ie = mpx_policy_init();
+    if (ie != ESP_OK) {
+        snprintf(why, sizeof(why), "policy initialization failed: %s", esp_err_to_name(ie));
+        return status_reply(req, "503 Service Unavailable", why);
+    }
+    return status_reply(req, "200 OK", nullptr);
+}
+
 }  // namespace
 
 int network::register_policy_routes(httpd_handle_t server,
@@ -634,6 +708,7 @@ int network::register_policy_routes(httpd_handle_t server,
         { "/v1/policy/log", HTTP_GET,  "GET",  policy_log_handler  },
         { "/v1/policy/bench", HTTP_GET, "GET", policy_bench_handler },
         { "/v1/policy/getup_log", HTTP_GET, "GET", policy_getup_log_handler },
+        { "/v1/policy/upload", HTTP_POST, "POST", policy_upload_handler },
     };
     int ok = 0;
     for (const auto &t : table) {

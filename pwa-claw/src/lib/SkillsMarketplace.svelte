@@ -50,6 +50,7 @@
   let tagFacets = $state(null);  // null = gateway unavailable, derive from skills
   let robotSkills = $state([]);
   let loading = $state(true);
+  let slow = $state(false);   // still loading after 8 s: say why
   let error = $state("");
   let displayCurrency = $state(detectCurrency());
 
@@ -81,8 +82,11 @@
   async function fetchSkills() {
     loading = true;
     error = "";
+    const slowTimer = setTimeout(() => { if (loading) slow = true; }, 8000);
     try { skills = await listSkills(); }
     catch (e) { error = e.message || "Failed to load the store"; skills = []; }
+    clearTimeout(slowTimer);
+    slow = false;
     loading = false;
   }
   async function fetchSkillTags() {
@@ -515,6 +519,7 @@
             </ul>
             <p class="muted small">RL skills come with the firmware: a new one arrives with a firmware update. Each runs the same way as Settings → RL walk.</p>
           {:else if loading}
+            {#if slow}<p class="muted small">The MangDang Store is slow to answer: after a quiet period it can take up to a minute. Your robot is fine, the controller and the other pages keep working.</p>{/if}
             <div class="sk-hero" aria-hidden="true"></div>
             {#each [0, 1, 2] as _}<div class="sk-row" aria-hidden="true"></div>{/each}
           {:else if error}

@@ -113,6 +113,12 @@ def main():
             yielded = busy
             print("pi_announce: " + ("another program has the link, standing by"
                                      if busy else "announcing"), flush=True)
+        if busy and fd is not None:                     # let go while the bridge runs
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
         ip = local_ip()
         if not busy and ip:
             try:
