@@ -778,8 +778,11 @@ static int l_fs_write(lua_State *L)
     char desc[256];
     std::snprintf(desc, sizeof(desc), "Write file '%s' (%zu bytes)", path, content_len);
 
-    // Request user permission (blocks until approved/denied, 60s timeout)
-    if (!ask_user("file_write", desc)) {
+    // Approved ahead (the person pressed Download in the Store for this file), else ask the person
+    // (blocks until approved/denied, 60s timeout)
+    if (network::write_granted(path)) {
+        network::report_action("file_write", desc, "approved");
+    } else if (!ask_user("file_write", desc)) {
         ESP_LOGW(TAG, "fs.write: user denied write to '%s'", path);
         lua_pushboolean(L, 0);
         return 1;
@@ -811,8 +814,10 @@ static int l_fs_delete(lua_State *L)
     char desc[256];
     std::snprintf(desc, sizeof(desc), "Delete file '%s'", path);
 
-    // Request user permission (blocks until approved/denied, 60s timeout)
-    if (!ask_user("file_delete", desc)) {
+    // Approved ahead (a Store download replacing this file), else ask the person (blocks, 60s timeout)
+    if (network::write_granted(path)) {
+        network::report_action("file_delete", desc, "approved");
+    } else if (!ask_user("file_delete", desc)) {
         ESP_LOGW(TAG, "fs.delete: user denied delete of '%s'", path);
         lua_pushboolean(L, 0);
         return 1;

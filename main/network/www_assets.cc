@@ -3,9 +3,12 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
+#include <vector>
 
 #include "esp_log.h"
 #include "esp_littlefs.h"
+#include "esp_rom_crc.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -100,10 +103,49 @@ const uint8_t *network::find_embedded_asset(const char *name, std::size_t *len)
     return nullptr;
 }
 
+/* A stamp of the embedded app: CRC-32 of every asset's name and bytes. /fs/www/.stamp holds the stamp of the copy
+ * on storage; when it matches (and every file is there at its size), the copy is current and boot skips it. */
+static uint32_t embedded_stamp()
+{
+    uint32_t crc = 0;
+    for (int i = 0; i < NUM_ASSETS; i++) {
+        const auto &a = ASSETS[i];
+        crc = esp_rom_crc32_le(crc, reinterpret_cast<const uint8_t *>(a.name), std::strlen(a.name));
+        crc = esp_rom_crc32_le(crc, a.start, a.size());
+    }
+    return crc;
+}
+
+static constexpr const char *STAMP_FILE = "/www/.stamp";
+
+static bool copy_is_current(uint32_t stamp)
+{
+    const std::vector<uint8_t> have = fs::read_file(STAMP_FILE);
+    char want[12];
+    std::snprintf(want, sizeof(want), "%08lx", static_cast<unsigned long>(stamp));
+    if (have.size() != 8 || std::memcmp(have.data(), want, 8) != 0) return false;
+    for (int i = 0; i < NUM_ASSETS; i++) {
+        if (ASSETS[i].size() == 0) continue;
+        char path[64];
+        std::snprintf(path, sizeof(path), "%s/www%s", MOUNT_POINT, ASSETS[i].name);
+        struct stat st = {};
+        if (stat(path, &st) != 0 || static_cast<size_t>(st.st_size) != ASSETS[i].size()) return false;
+    }
+    return true;
+}
+
 bool network::deploy_www_assets()
 {
-    // Re-deploy assets every boot to pick up firmware-embedded updates.
-    // The time cost (~50ms for 50KB) is negligible.
+    // The app's files are copied to LittleFS only when the firmware's copy changed (a new build of the app),
+    // not every boot: ~420 KB of flash writes took seconds before the HTTP server could start, while the
+    // screen already showed the robot's address. Unchanged: a stamp and a stat per file.
+    const int64_t t0 = esp_timer_get_time();
+    const uint32_t stamp = embedded_stamp();
+    if (copy_is_current(stamp)) {
+        ESP_LOGI(TAG, "PWA assets on LittleFS are current (%08lx), %d ms", static_cast<unsigned long>(stamp),
+                 static_cast<int>((esp_timer_get_time() - t0) / 1000));
+        return true;
+    }
 
     // Create the /www/ subdirectory inside LittleFS
     {
@@ -112,33 +154,30 @@ bool network::deploy_www_assets()
         mkdir(dir_path, 0755);
         ESP_LOGI(TAG, "Ensured www directory exists: %s", dir_path);
     }
+    fs::delete_file(STAMP_FILE);   // a copy cut short by a reset must not pass for current
 
     size_t total_bytes = 0;
     int deployed = 0;
-
     for (int i = 0; i < NUM_ASSETS; i++) {
         const auto &a = ASSETS[i];
         const size_t sz = a.size();
-
         if (sz == 0) {
             ESP_LOGW(TAG, "Skipping empty asset: %s", a.name);
             continue;
         }
-
         // Build the full LittleFS path
         char littlefs_path[64];
         std::snprintf(littlefs_path, sizeof(littlefs_path), "/www%s", a.name);
-
-        if (fs::write_file(littlefs_path, a.start, sz)) {
+        // No free-space walk per file: each replaces its old copy, and a write that runs out fails safely
+        if (fs::write_file(littlefs_path, a.start, sz, nullptr, false)) {
             total_bytes += sz;
             deployed++;
             ESP_LOGD(TAG, "  Deployed %s (%zu bytes)", a.name, sz);
         } else {
             ESP_LOGE(TAG, "  Failed to deploy %s", a.name);
-            // The failed file is left behind truncated, and the files after it
-            // may be an older firmware's. Either would be served before the
-            // firmware's own copy (http_server: storage first), so remove them:
-            // the app then comes from the firmware, whole and current.
+            // The files after it may be an older firmware's. They would be served before the firmware's own
+            // copy (http_server: storage first), so remove them: the app then comes from the firmware, whole
+            // and current.
             for (int j = i; j < NUM_ASSETS; j++) {
                 char stale[64];
                 std::snprintf(stale, sizeof(stale), "%s/www%s", MOUNT_POINT, ASSETS[j].name);
@@ -147,9 +186,11 @@ bool network::deploy_www_assets()
             return false;
         }
     }
-
-    ESP_LOGI(TAG, "Deployed %d PWA assets (%zu bytes) to LittleFS",
-             deployed, total_bytes);
-
+    char text[12];
+    std::snprintf(text, sizeof(text), "%08lx", static_cast<unsigned long>(stamp));
+    fs::write_file(STAMP_FILE, text, 8, nullptr, false);
+    ESP_LOGI(TAG, "Deployed %d PWA assets (%zu bytes) to LittleFS in %d ms (new app %08lx)",
+             deployed, total_bytes, static_cast<int>((esp_timer_get_time() - t0) / 1000),
+             static_cast<unsigned long>(stamp));
     return true;
 }

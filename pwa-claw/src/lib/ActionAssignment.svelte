@@ -32,7 +32,6 @@
     { id: "spin90", label: "Spin 90°", emoji: "🔃", color: "#D97A29", category: "gait" },
     { id: "jump", label: "Jump", emoji: "🤸", color: "#D97A29", category: "gait" },
     { id: "dig", label: "Dig", emoji: "⛏️", color: "#E08A2E", category: "gait" },
-    { id: "backflip_k7_405_l2", label: "Backflip without screen", emoji: "🤸", color: "#117a65", category: "gait" },
     { id: "backflip_k7_405_l2d3", label: "Backflip safe with screen", emoji: "🤸", color: "#D14949", category: "gait" },
   ];
 

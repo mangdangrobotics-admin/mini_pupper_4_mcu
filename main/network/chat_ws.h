@@ -142,6 +142,21 @@ bool allow_writes();
 bool set_allow_writes(bool allow);
 
 /**
+ * @brief The person approved writing these exact files (they pressed Download in the Store): for @p ttl_s
+ *        seconds, a script's write or delete of one of them is approved without the prompt, which still reaches
+ *        the app as "approved". Every other path still asks. Replaces the previous list; an empty list clears it.
+ * @param paths  up to PERM_GRANT_MAX paths on the robot's storage ("/skills/x.wasm"), each under 96 characters,
+ *               no ".." (a path without the leading "/" gets one)
+ * @param ttl_s  1 to 300 s
+ * @return the number of paths granted, or -1 when a path or the time is refused (nothing granted).
+ */
+static constexpr int PERM_GRANT_MAX = 8;
+int grant_writes(const char *const *paths, int n, uint32_t ttl_s);
+
+/** @brief Whether @p path is on the approved list and the list has not expired (it stays for its other uses). */
+bool write_granted(const char *path);
+
+/**
  * @brief Queue a Lua script for async execution in the worker task.
  *
  * Non-blocking — pushes the script to the Lua command queue and

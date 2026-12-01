@@ -29,6 +29,7 @@
 #include "sdk/wasm_host_functions.h"
 #include "util/sys_monitor.h"
 #include "util/stall_probe.h"
+#include "util/health.h"
 #include "voice/voice_glue.h"
 #include "wasm/registry.h"
 #include "wasm/wasm_sandbox.h"
@@ -177,6 +178,8 @@ extern "C" void app_main(void)
 		ESP_LOGE(TAG, "LittleFS mount failed — wasm sandbox unavailable");
 		return;
 	}
+	// ── Health: storage and RAM, a warning when either runs low (util/health.h) ──
+	util::health_start();
 
 	// ── Screen: the Display page's GIFs live on LittleFS ──────
 	display_glue::start_animations();

@@ -193,6 +193,22 @@ export async function enqueueLua(script) {
 }
 
 /**
+ * The files of a download the person just asked for: the robot writes them without its permission prompt
+ * for ttlS seconds (exact paths only; [] clears). POST /v1/agent/permissions/grant.
+ * Returns false on a robot without the route (it prompts as before).
+ */
+export async function grantWrites(paths, ttlS = 180) {
+  const res = await fetch("/v1/agent/permissions/grant", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths: paths.slice(0, 8), ttl_s: ttlS }),
+  });
+  if (res.status === 404) return false;
+  if (!res.ok) throw new Error(`Couldn't approve the download's files: ${res.status}`);
+  return true;
+}
+
+/**
  * Remove (refund/uninstall) a skill from this robot.
  * DELETE /v1/marketplace/robot/skills/{skillId}
  *   → DELETE /v1/robots/{uuid}/skills/{skillId}

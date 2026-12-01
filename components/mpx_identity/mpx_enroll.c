@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 
 #include "esp_http_client.h"
+#include "esp_netif.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -239,6 +240,18 @@ esp_err_t mpx_enroll_now(void)
 #define ENROLL_FAST_RETRY_MS   5000
 #define ENROLL_FAST_RETRIES    12
 #define ENROLL_SLOW_RETRY_MS   30000
+#define ENROLL_NET_POLL_MS     2000
+
+/* Whether the robot's Wi-Fi station has an IP address. Without one (no Wi-Fi set up yet, or not joined) a POST
+ * can only fail, and each failure prints three red lines from esp-tls and esp_http_client (no DNS). So the task
+ * waits for the network quietly, and its retries count only from then. */
+static bool sta_has_ip(void)
+{
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip;
+
+    return sta != NULL && esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr != 0;
+}
 
 static void enroll_task(void *arg)
 {
@@ -249,6 +262,10 @@ static void enroll_task(void *arg)
         if (!mpx_enroll_pending()) {
             vTaskDelete(NULL);
             return;
+        }
+        if (!sta_has_ip()) {
+            vTaskDelay(pdMS_TO_TICKS(ENROLL_NET_POLL_MS));
+            continue;
         }
         if (mpx_enroll_now() == ESP_OK) {
             vTaskDelete(NULL);

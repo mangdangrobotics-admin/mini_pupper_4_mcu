@@ -401,6 +401,7 @@
             {/if}
           </div>
 
+          {#if voice.music?.available !== false}
           <div class="music">
             <span class="field-label">Music {voice.music?.active ? `— playing ${voice.music.title || "…"}` : ""}</span>
             <div class="row">
@@ -418,6 +419,7 @@
             </div>
             <p class="note">Press WAKE or tap the mic, then ask for music. Playback resumes after the command.</p>
           </div>
+          {/if}
 
           {#if voiceError}<p class="note bad">{voiceError}</p>{/if}
         </section>

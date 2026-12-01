@@ -2,8 +2,12 @@
 #include "network/wifi_sta.h"
 
 #include <cstdio>
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <string>
+#include <utility>
 #include <cerrno>
 #include <fcntl.h>
 
@@ -64,6 +68,12 @@ static constexpr int         GATEWAY_PORT = CONFIG_APP_CHAT_SERVER_PORT;
 
 /* ── Buffer sizes ───────────────────────────────────────────── */
 static constexpr size_t HTTP_HEADER_BUF = 2048;
+/* A reply the robot holds whole (catalog JSON) never grows past this: a std::string that cannot grow aborts the
+ * firmware (C++ exceptions off), which rebooted the robot on an RL artifact download. Downloads stream instead
+ * (GatewaySink), holding at most one network read. */
+static constexpr size_t MAX_BUFFERED_RESPONSE = 256 * 1024;
+static constexpr size_t MAX_HEAD_BYTES = 8 * 1024;
+static constexpr size_t MAX_ERROR_BODY = 4 * 1024;
 static constexpr size_t HTTP_BODY_BUF   = 16384;
 
 /* ── Concurrency cap ────────────────────────────────────────────
@@ -83,12 +93,140 @@ static SemaphoreHandle_t inflight_sem()
     return s;
 }
 
+/* The value of response header @p name (case-insensitive), "" when absent. @p head: the status line and headers. */
+static std::string header_value(const std::string &head, const char *name)
+{
+    const size_t n = std::strlen(name);
+    size_t pos = head.find("\r\n");
+    while (pos != std::string::npos && pos + 2 < head.size()) {
+        const size_t line = pos + 2;
+        const size_t end = head.find("\r\n", line);
+        const size_t len = (end == std::string::npos ? head.size() : end) - line;
+        if (len > n && head[line + n] == ':' && strncasecmp(head.c_str() + line, name, n) == 0) {
+            size_t v = line + n + 1;
+            while (v < line + len && (head[v] == ' ' || head[v] == '\t')) ++v;
+            return head.substr(v, line + len - v);
+        }
+        pos = end;
+    }
+    return {};
+}
+
+/* A "Transfer-Encoding: chunked" body decoded: <hex size>[;ext]\r\n<data>\r\n ... 0\r\n\r\n. A malformed
+ * one gives what decoded so far. */
+static std::string dechunk(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    size_t pos = 0;
+    while (pos < in.size()) {
+        const size_t eol = in.find("\r\n", pos);
+        if (eol == std::string::npos) break;
+        const unsigned long size = std::strtoul(in.c_str() + pos, nullptr, 16);
+        if (size == 0) break;
+        const size_t data = eol + 2;
+        if (data + size > in.size()) {
+            out.append(in, data, std::string::npos);
+            break;
+        }
+        out.append(in, data, size);
+        pos = data + size + 2;
+    }
+    return out;
+}
+
+/* The streaming side of gateway_request(): the head kept until its blank line, then the body handed to the sink
+ * as it arrives, a chunked one decoded on the way. */
+struct Streamer {
+    GatewaySink *sink;
+    std::string head;
+    bool in_body = false, accepted = false, chunked = false, stop = false;
+    int status = 0;
+    std::string error_body;           // a refusal's body (not handed to the sink)
+    // chunked decoding
+    enum { SIZE, DATA, DATA_CRLF, DONE } cs = SIZE;
+    std::string size_line;
+    size_t chunk_left = 0;
+    size_t delivered = 0;
+
+    void body(const char *p, size_t n)
+    {
+        if (!accepted) {
+            const size_t room = MAX_ERROR_BODY - std::min(error_body.size(), MAX_ERROR_BODY);
+            error_body.append(p, std::min(n, room));
+            return;
+        }
+        if (!chunked) {
+            deliver(p, n);
+            return;
+        }
+        while (n && !stop && cs != DONE) {
+            if (cs == SIZE) {
+                const char c = *p++;
+                --n;
+                if (c == '\n') {
+                    chunk_left = std::strtoul(size_line.c_str(), nullptr, 16);
+                    size_line.clear();
+                    cs = chunk_left ? DATA : DONE;
+                } else if (c != '\r' && size_line.size() < 32) {
+                    size_line += c;
+                }
+            } else if (cs == DATA) {
+                const size_t k = std::min(n, chunk_left);
+                deliver(p, k);
+                p += k;
+                n -= k;
+                chunk_left -= k;
+                if (!chunk_left) { cs = DATA_CRLF; chunk_left = 2; }
+            } else {   // DATA_CRLF: the \r\n after a chunk
+                const size_t k = std::min(n, chunk_left);
+                p += k;
+                n -= k;
+                chunk_left -= k;
+                if (!chunk_left) cs = SIZE;
+            }
+        }
+    }
+
+    void deliver(const char *p, size_t n)
+    {
+        if (!n || stop) return;
+        if (!sink->on_data(sink->ctx, p, n)) stop = true;
+        delivered += n;
+    }
+
+    void feed(const char *p, size_t n)
+    {
+        if (in_body) { body(p, n); return; }
+        head.append(p, n);
+        const size_t end = head.find("\r\n\r\n");
+        if (end == std::string::npos) {
+            if (head.size() > MAX_HEAD_BYTES) stop = true;   // not HTTP
+            return;
+        }
+        in_body = true;
+        const char *sp = std::strchr(head.c_str(), ' ');
+        status = sp ? std::atoi(sp + 1) : 0;
+        const std::string headers = head.substr(0, end);
+        chunked = strncasecmp(header_value(headers, "Transfer-Encoding").c_str(), "chunked", 7) == 0;
+        const std::string ctype = header_value(headers, "Content-Type");
+        const long length = std::atol(header_value(headers, "Content-Length").c_str());
+        accepted = status >= 200 && status < 300 && sink->on_head(sink->ctx, status, ctype.c_str(), length);
+        const std::string rest = head.substr(end + 4);
+        head.clear();
+        if (!rest.empty()) body(rest.data(), rest.size());
+    }
+};
+
 std::string gateway_request(const char *method,
                             const char *path,
                             const std::string &body,
-                            bool &ok)
+                            bool &ok,
+                            std::string *content_type,
+                            GatewaySink *sink)
 {
     ok = false;
+    if (content_type) content_type->clear();
 
     // ── Echo mode check ───────────────────────────────────────
     if (std::strcmp(GATEWAY_HOST, "echo") == 0) {
@@ -209,7 +347,9 @@ std::string gateway_request(const char *method,
     request += std::string(method) + " " + path + " HTTP/1.1\r\n";
     request += "Host: " + std::string(GATEWAY_HOST) + ":" + port_str + "\r\n";
     request += "Connection: close\r\n";
-    request += "Accept: application/json\r\n";
+    // A policy artifact (GET /v1/skills/{id}/versions/{v}/artifact) is binary; everything else is JSON
+    request += std::strstr(path, "/artifact") ? "Accept: application/octet-stream, application/json\r\n"
+                                              : "Accept: application/json\r\n";
     if (has_body) {
         request += "Content-Type: application/json\r\n";
         request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -234,18 +374,48 @@ std::string gateway_request(const char *method,
 
     // ── Read response ─────────────────────────────────────────
     std::string response;
-    response.reserve(HTTP_BODY_BUF);
-    char buf[512];
+    char buf[1460];
     int n;
     int read_errno = 0;
+    bool too_big = false;
+    size_t received = 0;
+    Streamer streamer{ sink };
 
-    while ((n = recv(sock, buf, sizeof(buf) - 1, 0)) > 0) {
-        buf[n] = 0;
+    if (!sink) response.reserve(HTTP_BODY_BUF);
+    while ((n = recv(sock, buf, sizeof(buf), 0)) > 0) {
+        received += static_cast<size_t>(n);
+        if (sink) {
+            streamer.feed(buf, static_cast<size_t>(n));
+            if (streamer.stop || streamer.cs == Streamer::DONE) break;
+            continue;
+        }
+        if (response.size() + static_cast<size_t>(n) > MAX_BUFFERED_RESPONSE) {
+            too_big = true;
+            break;
+        }
         response.append(buf, n);
     }
     if (n < 0) read_errno = errno;
 
     close(sock);
+
+    if (sink) {
+        if (!streamer.in_body) {
+            ESP_LOGW(TAG, "Gateway gave no complete answer for %s %s (%u bytes, errno %d)", method, path,
+                     static_cast<unsigned>(received), read_errno);
+            return {};
+        }
+        ok = streamer.accepted;
+        ESP_LOGI(TAG, "Gateway HTTP status: %d for %s %s, %u bytes streamed%s", streamer.status, method, path,
+                 static_cast<unsigned>(streamer.delivered), streamer.stop ? " (stopped)" : "");
+        if (!ok) return std::move(streamer.error_body);
+        return {};
+    }
+    if (too_big) {
+        ESP_LOGE(TAG, "Gateway reply over %u KB for %s %s: refused (not held in RAM)",
+                 static_cast<unsigned>(MAX_BUFFERED_RESPONSE / 1024), method, path);
+        return {};
+    }
 
     if (response.empty()) {
         // Tell a timeout apart from a peer close: "timeout" means the gateway
@@ -287,9 +457,16 @@ std::string gateway_request(const char *method,
     }
 
     // ── Extract body (after "\r\n\r\n") ───────────────────────
-    const char *header_end = std::strstr(response.data(), "\r\n\r\n");
-    if (header_end) {
-        std::string body_str(header_end + 4);
+    // Binary-safe: a .mpxp artifact has zero bytes, which a C-string copy would cut at the first one.
+    const size_t header_end = response.find("\r\n\r\n");
+    if (header_end != std::string::npos) {
+        const std::string head = response.substr(0, header_end);
+        std::string body_str = std::move(response);   // in place: an artifact of up to 2 MB is not copied
+        body_str.erase(0, header_end + 4);
+        if (strncasecmp(header_value(head, "Transfer-Encoding").c_str(), "chunked", 7) == 0) {
+            body_str = dechunk(body_str);
+        }
+        if (content_type) *content_type = header_value(head, "Content-Type");
         ESP_LOGI(TAG, "Gateway response: %zu bytes (ok=%d)", body_str.size(), ok);
         return body_str;
     }

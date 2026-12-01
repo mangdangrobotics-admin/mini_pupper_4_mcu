@@ -5,6 +5,16 @@
   import { RL_SKILLS, ROBOT_NAME } from "./rlSkills.js";
   import { installMotionSkill, marketplaceSkillType } from "./skillActions.js";
   import {
+    RlInstallError,
+    installRlSkill,
+    isRlListing,
+    listRlSkills,
+    rlCompatibility,
+    rlIsInstalled,
+    rlKind,
+    rlReplaces,
+  } from "./rlStore.js";
+  import {
     listSkills,
     listSkillTags,
     getSkill,
@@ -13,6 +23,7 @@
     removeSkill,
     deploySkill,
     enqueueLua,
+    grantWrites,
     createCheckout,
     getOrder,
   } from "./marketplaceApi.js";
@@ -57,14 +68,47 @@
   let kind = $state("awa");         // "awa" (Web) | "wasm" (Move) | "rl" (RL, built into the firmware)
   let rlOpen = $state(null);        // the RL skill whose sheet is open
   let rlBuiltins = $state(null);    // GET /v1/policy "builtins"; [] = no RL walk in this firmware, null = not read
+  let rlStatus = $state(null);      // the rest of GET /v1/policy: this robot's model, what is installed
+  // RL skills from the Store (rlStore.js): published policies for this robot's model, installed on Install
+  let rlStore = $state(null);       // null = not read yet, [] = none for this robot
+  let rlStoreError = $state("");
   async function loadRl() {
     try {
       const r = await fetch("/v1/policy", { cache: "no-store" });
       const j = r.ok ? await r.json() : null;
       rlBuiltins = j && j.available !== false && Array.isArray(j.builtins) ? j.builtins : [];
+      rlStatus = j && j.available !== false ? j : null;
     } catch { rlBuiltins = null; }
   }
-  $effect(() => { if (kind === "rl") loadRl(); });
+  async function loadRlStore() {
+    rlStoreError = "";
+    try {
+      rlStore = await listRlSkills(rlStatus?.this_robot || "", { currency: displayCurrency });
+    } catch (e) {
+      rlStore = [];
+      rlStoreError = e.message || "The Store isn't reachable";
+    }
+  }
+  $effect(() => { if (kind === "rl") loadRl().then(loadRlStore); });
+  const thisRobot = $derived(rlStatus?.this_robot || "");
+  const rlInstalled = (s) => rlIsInstalled(s, rlStatus);
+  // What the RL sheet runs once a Store skill is installed: the robot's "custom" skill (or its get-up)
+  function rlSheetSkill(s) {
+    const getup = rlKind(s).slot === "getup";
+    return {
+      id: getup ? "rl_custom_getup" : "rl_custom",
+      ...(getup ? { kind: "getup" } : {}),
+      policy: getup ? "getup" : "custom",
+      title: s.title,
+      tagline: `${rlKind(s).how} · from the Store`,
+      description: s.description || rlStatus?.skill?.summary || `${s.title}, installed from the Store.`,
+      robot: s.robot || thisRobot,
+      modes: getup ? [] : ["omni", "forward"],
+      tags: ["store"],
+      author: author(s),
+      price: priceLabel(s),
+    };
+  }
   let collection = $state(null);    // null = discovery; { tag } = full listing
   let sortOrder = $state("popular");
   let scrollEl = $state(null);
@@ -107,11 +151,12 @@
     setPreferredCurrency(code);
     displayCurrency = code;
     await fetchSkills();
+    if (kind === "rl") await loadRlStore();
   }
   $effect(() => { refreshAll(); });
 
   // ── Helpers ──
-  const typeOf = marketplaceSkillType;
+  const typeOf = (s) => marketplaceSkillType(s) ?? (isRlListing(s) ? "rl" : null);
   const isOwned = (id) => robotSkills.some((s) => s.skill_id === id);
   function author(skill) {
     if (detailManifest?.author && detailSkill?.id === skill?.id) return detailManifest.author;
@@ -140,7 +185,10 @@
   }
   const isFree = (s) => priceLabel(s) === "Free";
   const canonicalCurrency = (s) => s?.price?.currency ?? "USD";
-  const buttonLabel = (s) => (isOwned(s.id) ? "Open" : isFree(s) ? "Get" : priceLabel(s));
+  const buttonLabel = (s) => (isOwned(s.id)
+    ? (typeOf(s) === "rl" && !rlInstalled(s) ? "Install" : "Open")
+    : isFree(s) ? "Get" : priceLabel(s));
+  const kindLabel = (s) => (typeOf(s) === "wasm" ? "Move skill" : typeOf(s) === "rl" ? `RL skill · ${rlKind(s).label}` : "Web skill");
 
   // ── Browse lists ──
   const kindName = $derived(kind === "wasm" ? "Move" : kind === "rl" ? "RL" : "Web");
@@ -148,6 +196,7 @@
   const featured = $derived(ofKind.find((s) => !isOwned(s.id)) ?? ofKind[0] ?? null);
   const tagLabel = (tag) => tag.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   const rowSubtitle = (s) => {
+    if (typeOf(s) === "rl") return `${kindLabel(s)}${rlInstalled(s) ? " · on this robot" : ""}`;
     const label = `${typeOf(s) === "wasm" ? "Move" : "Web"} skill`;
     return tagsOf(s).length ? `${label} · ${tagLabel(tagsOf(s)[0])}` : label;
   };
@@ -189,6 +238,12 @@
   function closeSearch() { searching = false; query = ""; }
 
   function act(s) {
+    if (typeOf(s) === "rl") {
+      if (!isOwned(s.id)) openCheckout(s);
+      else if (rlInstalled(s)) rlOpen = rlSheetSkill(s);
+      else openRlInstall(s);
+      return;
+    }
     if (isOwned(s.id)) onNavigate?.("skills");
     else openCheckout(s);
   }
@@ -300,7 +355,7 @@
       if (generation !== checkoutGeneration) return;
       // Owning a Move skill and installing it are separate choices. Leave the
       // package in the Store until the owner explicitly downloads it.
-      checkoutStage = typeOf(skill) === "wasm" ? "owned" : "paid";
+      checkoutStage = typeOf(skill) === "wasm" || typeOf(skill) === "rl" ? "owned" : "paid";
     } catch (e) {
       if (generation !== checkoutGeneration) return;
       console.error("Fulfillment failed:", e);
@@ -308,7 +363,66 @@
       checkoutError = e.message || "The skill could not be prepared";
     }
   }
+  // ── RL skills from the Store: install = check the robot, download, verify, upload (rlStore.js) ──
+  let rlStage = $state("");          // check | download | verify | install
+  let rlProgress = $state(0);        // the download, 0..1
+  let rlOtherOk = $state(false);     // the person accepted a skill trained for the other robot model
+  let rlSlow = $state(false);        // the download has not started after a while: the Store is waking up
+  let rlSlowTimer = null;
+  function openRlInstall(skill) {
+    ++checkoutGeneration;
+    purchaseStarted = true;
+    stopCheckoutPoll();
+    checkoutSkill = skill;
+    checkoutOrderId = "";
+    checkoutError = "";
+    rlOtherOk = false;
+    checkoutStage = "owned";
+  }
+  async function installStoreRl() {
+    const skill = checkoutSkill;
+    const generation = checkoutGeneration;
+    if (!skill || typeOf(skill) !== "rl" || !["owned", "install-error"].includes(checkoutStage)) return;
+    checkoutStage = "installing";
+    checkoutError = "";
+    rlStage = "check";
+    rlProgress = 0;
+    try {
+      await installRlSkill(skill, {
+        allowOtherRobot: rlOtherOk,
+        onStage: (stage, p) => {
+          if (generation !== checkoutGeneration) return;
+          if (stage !== rlStage) {
+            clearTimeout(rlSlowTimer);
+            rlSlow = false;
+            if (stage === "download") {
+              rlSlowTimer = setTimeout(() => { if (rlStage === "download" && rlProgress < 0.02) rlSlow = true; }, 12000);
+            }
+          }
+          rlStage = stage;
+          rlProgress = p || 0;
+          if (rlProgress >= 0.02) rlSlow = false;
+        },
+      });
+      if (generation !== checkoutGeneration) return;
+      await loadRl();
+      checkoutStage = "paid";
+    } catch (e) {
+      if (generation !== checkoutGeneration) return;
+      console.error("RL install failed:", e);
+      checkoutStage = "install-error";
+      checkoutError = e instanceof RlInstallError ? e.message : (e.message || "The skill could not be installed");
+    }
+  }
+  const rlSteps = [
+    { id: "check", label: "Checking the robot" },
+    { id: "download", label: "Downloading" },
+    { id: "verify", label: "Checking the file" },
+    { id: "install", label: "Installing and self-testing" },
+  ];
+
   async function installPurchasedSkill() {
+    if (typeOf(checkoutSkill) === "rl") return installStoreRl();
     const skill = checkoutSkill;
     const generation = checkoutGeneration;
     if (!skill || typeOf(skill) !== "wasm" || !["owned", "install-error"].includes(checkoutStage)) return;
@@ -320,6 +434,7 @@
       await installMotionSkill(skill.id, {
         deploySkill,
         enqueueLua,
+        grantWrites,
         onPaths: (paths) => rememberDeployment(skill.id, paths),
       });
       if (generation !== checkoutGeneration) return;
@@ -332,7 +447,7 @@
     }
   }
   function retryPurchase() {
-    if (typeOf(checkoutSkill) === "wasm") installPurchasedSkill();
+    if (typeOf(checkoutSkill) === "wasm" || typeOf(checkoutSkill) === "rl") installPurchasedSkill();
     else {
       purchaseStarted = false;
       finishPurchase(checkoutSkill);
@@ -348,6 +463,7 @@
   <span
     class="app-ico"
     class:motion={typeOf(s) === "wasm"}
+    class:rl={typeOf(s) === "rl" && !s?.icon_url}
     class:has-image={Boolean(s?.icon_url)}
     style="--s: {size}px"
     aria-hidden="true"
@@ -362,7 +478,11 @@
         onerror={(e) => e.currentTarget.parentElement.classList.add("broken")}
       >
     {/if}
-    <i></i><i></i>
+    {#if typeOf(s) === "rl" && !s?.icon_url}
+      <svg width={Math.round(size * 0.52)} height={Math.round(size * 0.52)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7.5 7.5l3.5 8.5M16.5 7.5L13 16M8 6h8"/></svg>
+    {:else}
+      <i></i><i></i>
+    {/if}
   </span>
 {/snippet}
 
@@ -408,7 +528,7 @@
             <span class="d-sub">{author(detailSkill)} · v{detailManifest?.version || detailSkill.current_version || "1.0"}</span>
             <div class="d-act">
               {@render getBtn(detailSkill, true)}
-              <span class="kind-chip" class:motion={typeOf(detailSkill) === "wasm"}>{typeOf(detailSkill) === "wasm" ? "Move skill" : "Web skill"}</span>
+              <span class="kind-chip" class:motion={typeOf(detailSkill) === "wasm"} class:rl={typeOf(detailSkill) === "rl"}>{kindLabel(detailSkill)}</span>
             </div>
           </div>
         </div>
@@ -419,11 +539,19 @@
           {#if detailManifest?.description || detailSkill.description}
             <p class="d-desc">{detailManifest?.description || detailSkill.description}</p>
           {/if}
-          <SkillPreview
-            skillId={detailData?.id || detailSkill.id}
-            version={detailManifest?.version || detailData?.current_version || detailSkill.current_version || "1.0"}
-            preview={detailData?.preview}
-          />
+          {#if typeOf(detailSkill) === "rl"}
+            {@const compat = rlCompatibility(detailSkill, thisRobot)}
+            {#if !compat.ok}
+              <p class="rl-warn">{compat.reason}</p>
+            {/if}
+            <p class="rl-how">{rlKind(detailSkill).how}. It runs on the robot's own chip; the first time, start it with the robot lifted on a stand.</p>
+          {:else}
+            <SkillPreview
+              skillId={detailData?.id || detailSkill.id}
+              version={detailManifest?.version || detailData?.current_version || detailSkill.current_version || "1.0"}
+              preview={detailData?.preview}
+            />
+          {/if}
           {#if detailManifest?.capabilities?.length}
             <section class="d-sec">
               <h2>Uses</h2>
@@ -439,7 +567,13 @@
           <section class="d-sec facts">
             <div><span>Price</span><b>{priceLabel(detailSkill)}</b></div>
             <div><span>Version</span><b>{detailManifest?.version || detailSkill.current_version || "1.0"}</b></div>
-            <div><span>Runs</span><b>{typeOf(detailSkill) === "wasm" ? "On the robot" : "With the AI"}</b></div>
+            {#if typeOf(detailSkill) === "rl"}
+              <div><span>For</span><b>{(detailSkill.robot || "").toUpperCase() || "?"}</b></div>
+              <div><span>Type</span><b>{rlKind(detailSkill).label}</b></div>
+              <div><span>Size</span><b>{Math.round((detailSkill.artifact_size_bytes || 0) / 1024)} KB</b></div>
+            {:else}
+              <div><span>Runs</span><b>{typeOf(detailSkill) === "wasm" ? "On the robot" : "With the AI"}</b></div>
+            {/if}
           </section>
           {#if isOwned(detailSkill.id)}
             <button type="button" class="refund" disabled={actionInFlight === detailSkill.id} onclick={() => handleRefund(detailSkill.id)}>
@@ -495,10 +629,11 @@
               <div>
                 <span class="kicker">RL skills</span>
                 <h2>Learned on the robot's own chip</h2>
-                <p>Walks trained in simulation with reinforcement learning, running on the ESP32-S3 itself. Tap one to pick its speed, weights and how to run it.</p>
+                <p>Walks and moves trained in simulation with reinforcement learning, running on the ESP32-S3 itself. Some come with the firmware; more are in the Store below.</p>
               </div>
               <span class="collection-mark" aria-hidden="true"><i></i><i></i></span>
             </section>
+            <h3 class="rl-sec">Built into the firmware</h3>
             <ul class="rows">
               {#each RL_SKILLS as r (r.id)}
                 {@const onRobot = rlBuiltins?.includes(r.policy)}
@@ -517,7 +652,23 @@
                 </li>
               {/each}
             </ul>
-            <p class="muted small">RL skills come with the firmware: a new one arrives with a firmware update. Each runs the same way as Settings → RL walk.</p>
+            <h3 class="rl-sec">From the Store{thisRobot ? ` · for ${thisRobot.toUpperCase()}` : ""}</h3>
+            {#if rlStatus === null && rlBuiltins !== null}
+              <p class="muted small">This robot's firmware has no RL skills, so it can't install them. Update the firmware first.</p>
+            {:else if rlStore === null}
+              {#each [0, 1] as _}<div class="sk-row" aria-hidden="true"></div>{/each}
+            {:else if rlStoreError}
+              <div class="empty">
+                <p class="empty-title">The Store isn't reachable</p>
+                <p class="muted">The robot needs to be on Wi‑Fi with internet to show RL skills from the Store.</p>
+                <button type="button" class="dark-btn" onclick={loadRlStore}>Try again</button>
+              </div>
+            {:else if rlStore.length === 0}
+              <p class="muted small">No RL skills for {thisRobot ? thisRobot.toUpperCase() : "this robot"} in the Store yet. New ones appear here as they're published.</p>
+            {:else}
+              <ul class="rows">{#each rlStore as s (s.id)}{@render row(s, 0)}{/each}</ul>
+            {/if}
+            <p class="muted small">Installing a Store RL skill makes it this robot's custom RL skill (a get-up becomes its get-up). Run it from Skills → RL skills.</p>
           {:else if loading}
             {#if slow}<p class="muted small">The MangDang Store is slow to answer: after a quiet period it can take up to a minute. Your robot is fine, the controller and the other pages keep working.</p>{/if}
             <div class="sk-hero" aria-hidden="true"></div>
@@ -639,11 +790,29 @@
       <span class="grab" aria-hidden="true"></span>
       <div class="pay-item">
         {@render icon(checkoutSkill, 52)}
-        <span class="pay-txt"><b>{checkoutSkill.title}</b><span>{typeOf(checkoutSkill) === "wasm" ? "Move skill" : "Web skill"}</span></span>
+        <span class="pay-txt"><b>{checkoutSkill.title}</b><span>{kindLabel(checkoutSkill)}</span></span>
         <b class="pay-amt">{priceLabel(checkoutSkill)}</b>
       </div>
 
-      {#if checkoutStage === "owned"}
+      {#if checkoutStage === "owned" && typeOf(checkoutSkill) === "rl"}
+        {@const compat = rlCompatibility(checkoutSkill, thisRobot)}
+        {@const replaces = rlReplaces(checkoutSkill, rlStatus)}
+        <div class="done">
+          <span class="tick" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l6 5.5L20 6"/></svg></span>
+          <h3>{checkoutOrderId ? "It's yours" : "Install on the robot"}</h3>
+          <p class="muted">{rlKind(checkoutSkill).how}. Installing takes about half a minute; keep this page open.</p>
+          {#if replaces}<p class="rl-note">{replaces}</p>{/if}
+          {#if checkoutOrderId}<p class="order">Order {checkoutOrderId}</p>{/if}
+        </div>
+        {#if !compat.ok && compat.otherRobot}
+          <p class="rl-warn">{compat.reason}</p>
+          <label class="rl-ack"><input type="checkbox" bind:checked={rlOtherOk} /> I understand, install it anyway</label>
+        {:else if !compat.ok}
+          <p class="rl-warn">{compat.reason}</p>
+        {/if}
+        <button type="button" class="dark-btn wide" disabled={!compat.ok && !(compat.otherRobot && rlOtherOk)} onclick={installPurchasedSkill}>Install on the robot</button>
+        <button type="button" class="text-btn wide" onclick={closeCheckout}>{checkoutOrderId ? "Later" : "Cancel"}</button>
+      {:else if checkoutStage === "owned"}
         <div class="done">
           <span class="tick" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l6 5.5L20 6"/></svg></span>
           <h3>It's yours</h3>
@@ -652,6 +821,14 @@
         </div>
         <button type="button" class="dark-btn wide" onclick={installPurchasedSkill}>Download now</button>
         <button type="button" class="text-btn wide" onclick={closeCheckout}>Dismiss</button>
+      {:else if checkoutStage === "paid" && typeOf(checkoutSkill) === "rl"}
+        <div class="done">
+          <span class="tick" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l6 5.5L20 6"/></svg></span>
+          <h3>Installed</h3>
+          <p class="muted">{checkoutSkill.title} is on the robot and passed its self-test. Try it lifted on a stand first, then on the floor with space around it.</p>
+        </div>
+        <button type="button" class="dark-btn wide" onclick={() => { const s = checkoutSkill; closeCheckout(); rlOpen = rlSheetSkill(s); }}>Try it now</button>
+        <button type="button" class="text-btn wide" onclick={closeCheckout}>Keep browsing</button>
       {:else if checkoutStage === "paid"}
         <div class="done">
           <span class="tick" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l6 5.5L20 6"/></svg></span>
@@ -661,6 +838,10 @@
         </div>
         <button type="button" class="dark-btn wide" onclick={() => { closeCheckout(); onNavigate?.("skills"); }}>Open Skills</button>
         <button type="button" class="text-btn wide" onclick={closeCheckout}>Keep browsing</button>
+      {:else if checkoutStage === "install-error" && typeOf(checkoutSkill) === "rl"}
+        <p class="err">Not installed. {checkoutError}</p>
+        <button type="button" class="dark-btn wide" onclick={retryPurchase}>Try again</button>
+        <button type="button" class="text-btn wide" onclick={closeCheckout}>Close</button>
       {:else if checkoutStage === "install-error"}
         <p class="err">Purchase complete, but the {typeOf(checkoutSkill) === "wasm" ? "Move skill was not installed" : "Web skill could not be refreshed"}: {checkoutError}</p>
         <button type="button" class="dark-btn wide" onclick={retryPurchase}>Retry install</button>
@@ -669,10 +850,24 @@
         <p class="err">{checkoutError || "Something went wrong."}</p>
         <button type="button" class="dark-btn wide" onclick={() => handleCheckout(checkoutSkill)}>Try again</button>
         <button type="button" class="text-btn wide" onclick={closeCheckout}>Close</button>
+      {:else if checkoutStage === "installing" && typeOf(checkoutSkill) === "rl"}
+        {@const at = rlSteps.findIndex((x) => x.id === rlStage)}
+        <ol class="rl-steps" aria-live="polite">
+          {#each rlSteps as step, i (step.id)}
+            <li class:past={i < at} class:now={i === at}>
+              <span class="dot" aria-hidden="true">{#if i < at}✓{:else if i === at}<span class="spinner"></span>{/if}</span>
+              <span>{step.label}{#if step.id === "download" && i === at && rlProgress > 0}{` · ${Math.round(rlProgress * 100)}%`}{/if}</span>
+            </li>
+          {/each}
+        </ol>
+        {#if rlSlow}
+          <p class="muted small center">The Store is slow to answer: after a quiet period it can take up to a minute. Your robot is fine.</p>
+        {/if}
+        <p class="muted small center">The robot downloads it itself, so this carries on if your phone sleeps. It keeps its current skill until the new one passes its self-test.</p>
       {:else if checkoutStage === "installing"}
         <p class="muted center"><span class="spinner" aria-hidden="true"></span>Installing on the robot…</p>
       {:else if checkoutStage === "fulfilling"}
-        <p class="muted center"><span class="spinner" aria-hidden="true"></span>{typeOf(checkoutSkill) === "wasm" ? "Confirming your Move skill…" : "Preparing your Web skill…"}</p>
+        <p class="muted center"><span class="spinner" aria-hidden="true"></span>{typeOf(checkoutSkill) === "wasm" ? "Confirming your Move skill…" : typeOf(checkoutSkill) === "rl" ? "Confirming your RL skill…" : "Preparing your Web skill…"}</p>
       {:else if checkoutStage === "creating"}
         <p class="muted center"><span class="spinner" aria-hidden="true"></span>Getting checkout ready…</p>
       {:else}
@@ -834,6 +1029,22 @@
   .d-act { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
   .kind-chip { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 8px; background: #FFF6B0; color: #5B4E00; }
   .kind-chip.motion { background: #E3EEFF; color: #1F4F99; }
+  .kind-chip.rl { background: var(--ink); color: var(--mpx-yellow); }
+
+  /* RL skills from the Store */
+  .rl-sec { font-size: 13px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--sub); margin: 6px 0 -6px; }
+  .rl-warn { font-size: 14px; color: #7A4B00; background: #FFF1D6; border-radius: 12px; padding: 10px 12px; }
+  .rl-note { font-size: 14px; color: var(--ink); background: var(--ground); border-radius: 12px; padding: 8px 12px; margin-top: 8px; }
+  .rl-how { font-size: 15px; line-height: 1.45; color: #3F3C37; }
+  .rl-ack { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; padding: 4px 2px; cursor: pointer; }
+  .rl-ack input { width: 20px; height: 20px; accent-color: var(--ink); }
+  .rl-steps { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  .rl-steps li { display: flex; align-items: center; gap: 12px; font-size: 16px; color: var(--sub); }
+  .rl-steps li.now { color: var(--ink); font-weight: 700; }
+  .rl-steps li.past { color: var(--ink); }
+  .rl-steps .dot { width: 26px; height: 26px; border-radius: 13px; background: var(--ground); display: grid; place-items: center; font-size: 14px; font-weight: 800; flex-shrink: 0; }
+  .rl-steps li.past .dot { background: var(--ink); color: var(--mpx-yellow); }
+  .rl-steps .spinner { margin: 0; }
   .d-desc { font-size: 16px; line-height: 1.5; }
   .d-sec { display: flex; flex-direction: column; gap: 8px; }
   .d-sec h2 { font-size: 18px; font-weight: 800; }

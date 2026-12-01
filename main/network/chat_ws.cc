@@ -104,6 +104,21 @@ static void load_allow_writes()
 }
 
 
+/* ── Writes approved ahead (grant_writes): the files of a Store download ── */
+static constexpr size_t PERM_GRANT_PATH = 96;
+static char s_grant_paths[PERM_GRANT_MAX][PERM_GRANT_PATH];
+static int s_grant_count = 0;
+static int64_t s_grant_until_us = 0;
+static portMUX_TYPE s_grant_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* "/x" and "x" are the same file on the robot's storage */
+static bool grant_path_norm(const char *in, char out[PERM_GRANT_PATH])
+{
+    if (!in || !*in || std::strstr(in, "..")) return false;
+    const int k = std::snprintf(out, PERM_GRANT_PATH, "%s%s", in[0] == '/' ? "" : "/", in);
+    return k > 1 && k < static_cast<int>(PERM_GRANT_PATH);
+}
+
 /* ── PWA WebSocket client entry ──────────────────────────── */
 static constexpr size_t MAX_PWA_WS_CLIENTS = 4;
 static constexpr size_t PWA_FRAG_MAX = 4096;
@@ -2503,6 +2518,39 @@ bool set_allow_writes(bool allow)
     s_perm_allow_writes = allow;
     ESP_LOGW(TAG, "Allow writes %s", allow ? "ON: requests are approved without asking" : "off");
     return true;
+}
+
+int grant_writes(const char *const *paths, int n, uint32_t ttl_s)
+{
+    if (n < 0 || n > PERM_GRANT_MAX || (n > 0 && (ttl_s < 1 || ttl_s > 300))) return -1;
+    char norm[PERM_GRANT_MAX][PERM_GRANT_PATH];
+    for (int i = 0; i < n; ++i) {
+        if (!grant_path_norm(paths[i], norm[i])) return -1;
+    }
+    taskENTER_CRITICAL(&s_grant_mux);
+    std::memcpy(s_grant_paths, norm, sizeof(norm));
+    s_grant_count = n;
+    s_grant_until_us = n ? esp_timer_get_time() + static_cast<int64_t>(ttl_s) * 1000000 : 0;
+    taskEXIT_CRITICAL(&s_grant_mux);
+    if (n) {
+        ESP_LOGI(TAG, "Writes approved ahead for %u s: %d file(s), first %s", static_cast<unsigned>(ttl_s), n, norm[0]);
+    } else {
+        ESP_LOGI(TAG, "Writes approved ahead: cleared");
+    }
+    return n;
+}
+
+bool write_granted(const char *path)
+{
+    char norm[PERM_GRANT_PATH];
+    if (!grant_path_norm(path, norm)) return false;
+    bool hit = false;
+    taskENTER_CRITICAL(&s_grant_mux);
+    if (s_grant_count && esp_timer_get_time() < s_grant_until_us) {
+        for (int i = 0; i < s_grant_count && !hit; ++i) hit = std::strcmp(s_grant_paths[i], norm) == 0;
+    }
+    taskEXIT_CRITICAL(&s_grant_mux);
+    return hit;
 }
 
 /* ── Public helper: queue a Lua script for async execution ─── */

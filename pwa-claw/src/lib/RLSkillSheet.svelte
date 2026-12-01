@@ -15,6 +15,7 @@
    */
   import { untrack } from "svelte";
   import { ROBOT_NAME } from "./rlSkills.js";
+  import { forgetRlInstall } from "./rlStore.js";
 
   let { skill, onClose } = $props();
 
@@ -237,13 +238,29 @@
     onClose?.();
   }
 
+  // The uploaded or Store skill ("custom"): deleted from the robot, the built-in walk loaded in its place
+  async function removeCustom() {
+    if (busy || active) return;
+    if (!confirm(`Remove ${skill.title || "this RL skill"} from the robot? You can install it again from the Store.`)) return;
+    busy = true;
+    try {
+      const { r, j } = await call({ action: "custom_remove" });
+      if (r.ok) { forgetRlInstall("custom"); say("Removed from the robot."); onClose?.(); }
+      else if (r.status === 400) say("Update the robot's firmware to remove skills here.", true);
+      else say(j?.error || "Could not remove it.", true);
+    } catch {
+      say("The robot did not answer.", true);
+    }
+    busy = false;
+  }
+
   // The uploaded get-up: back to the one built into the firmware
   async function useBuiltinGetup() {
     if (busy || active) return;
     busy = true;
     try {
       const { r, j } = await call({ action: "getup_builtin" });
-      if (r.ok) { say("The built-in get-up is back."); onClose?.(); }
+      if (r.ok) { forgetRlInstall("getup"); say("The built-in get-up is back."); onClose?.(); }
       else say(j?.error || "Could not switch.", true);
     } catch {
       say("The robot did not answer.", true);
@@ -434,6 +451,9 @@
         <p class="muted">Another RL run is on (from the RL walk page or ROS). Stop it there first.</p>
       {/if}
 
+      {#if skill.policy === "custom" && !active}
+        <button type="button" class="link" disabled={busy} onclick={removeCustom}>Remove from the robot</button>
+      {/if}
       {#if msg}<p class="msg" class:bad={msgBad} role="status">{msg}</p>{/if}
     {/if}
   </div>

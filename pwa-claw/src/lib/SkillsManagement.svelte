@@ -5,6 +5,7 @@
     toggleSkill,
     deploySkill,
     enqueueLua,
+    grantWrites,
   } from "./marketplaceApi.js";
   import {
     deleteSkillFiles,
@@ -20,6 +21,7 @@
   } from "./skillActions.js";
   import RLSkillSheet from "./RLSkillSheet.svelte";
   import { RL_SKILLS, ROBOT_NAME } from "./rlSkills.js";
+  import { readRlInstalls } from "./rlStore.js";
 
   /**
    * Web skills run in the Agent and are switched on or off. Move skills are
@@ -53,20 +55,28 @@
   // A skill uploaded with the SDK (mpx rl upload -> POST /v1/policy/upload) is the policy "custom"; the robot
   // says what it is (GET /v1/policy "skill": its title, a walk or a one-shot) once it has been loaded.
   const KIND_TEXT = { continuous: "Runs until you stop it", oneshot: "A motion, once", after_fall: "A get-up" };
+  // Installed from the Store (rlStore.js keeps a note on this phone): said so, rather than "uploaded with the SDK"
+  const fromStore = (slot, name) => {
+    const note = readRlInstalls()[slot];
+    return !!note && (!name || !note.policy_name || note.policy_name === name);
+  };
   const customRl = (info) => {
     const sk = info?.builtin === "custom" && info?.skill ? info.skill : null;
+    const store = fromStore("custom", info?.name);
+    const how = store ? "from the Store" : "uploaded with the SDK";
     return {
       id: "rl_custom",
       policy: "custom",
-      title: sk?.title || "Your uploaded policy",
-      tagline: sk ? `${KIND_TEXT[sk.mode] || "RL skill"} · uploaded with the SDK` : "Uploaded with the SDK (mpx rl upload)",
-      description: sk?.summary ||
-        "The policy you uploaded with the Mini Pupper 4 SDK. It runs on the robot's own chip at 50 Hz. " +
-        "Start it lifted on a stand the first time.",
+      title: sk?.title || (store ? "Your RL skill from the Store" : "Your uploaded policy"),
+      tagline: sk ? `${KIND_TEXT[sk.mode] || "RL skill"} · ${how}` : (store ? "Installed from the Store" : "Uploaded with the SDK (mpx rl upload)"),
+      description: sk?.summary || (store
+        ? "The RL skill you installed from the Store. It runs on the robot's own chip at 50 Hz. Start it lifted on a stand the first time."
+        : "The policy you uploaded with the Mini Pupper 4 SDK. It runs on the robot's own chip at 50 Hz. " +
+          "Start it lifted on a stand the first time."),
       robot: (info?.builtin === "custom" && info?.robot) || "your robot",
       modes: ["omni", "forward"],
       tags: ["custom"],
-      author: "You",
+      author: store ? "Store" : "You",
       price: "Free",
     };
   };
@@ -75,8 +85,8 @@
     id: "rl_custom_getup",
     kind: "getup",
     policy: "getup",
-    title: "Your uploaded get-up",
-    tagline: "Gets the robot up · uploaded with the SDK",
+    title: fromStore("getup", info?.getup_name) ? "Your get-up from the Store" : "Your uploaded get-up",
+    tagline: `Gets the robot up · ${fromStore("getup", info?.getup_name) ? "from the Store" : "uploaded with the SDK"}`,
     description:
       "The get-up you uploaded with the Mini Pupper 4 SDK. It replaces the built-in one: the Get up button, " +
       "\"never stays down\" and \"always gets back up\" use it.",
@@ -260,6 +270,7 @@
       await installMotionSkill(item.key, {
         deploySkill,
         enqueueLua,
+        grantWrites,
         onPaths: (paths) => {
           // Keep auxiliary paths even if a later step fails, so Remove can
           // clean up a partial deployment instead of leaving orphan files.
@@ -348,7 +359,7 @@
         {:else if rlSkills.length === 0}
           <div class="empty">
             <p class="empty-title">No RL skills on this robot</p>
-            <p class="empty-desc">RL skills are policies built into the firmware or uploaded with the SDK (mpx rl upload). See them in the Store; a firmware with the policy brings it here.</p>
+            <p class="empty-desc">RL skills are built into the firmware, installed from the Store (Store → RL skills) or uploaded with the SDK (mpx rl upload).</p>
             <button type="button" class="ghost" onclick={() => onNavigate?.("store")}>Go to the Store</button>
           </div>
         {:else}
@@ -446,7 +457,7 @@
   {/if}
 
   {#if rlOpen}
-    <RLSkillSheet skill={rlOpen} onClose={() => (rlOpen = null)} />
+    <RLSkillSheet skill={rlOpen} onClose={() => { rlOpen = null; loadRl(); }} />
   {/if}
 </div>
 

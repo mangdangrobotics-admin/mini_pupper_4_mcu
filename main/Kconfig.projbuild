@@ -445,7 +445,7 @@ config APP_STALL_PROBE
     bool "Stall probe: log what freezes core 0 (diagnostics)"
     default n
     help
-        Logs every freeze of core 0 longer than 12 ms, and which task ran on
+        Logs every freeze of core 0 longer than 4 ms, and which task ran on
         core 0 meanwhile, sampled from core 1 at 1 kHz (main/util/stall_probe.cc).
         A freeze that core 1 shares (missing samples) is a flash operation.
         For finding what delays the RL tick and the IMU; costs a top-priority
@@ -785,6 +785,19 @@ config APP_VOICE_ENABLE
 
 if APP_VOICE_ENABLE
 
+config APP_MUSIC_ENABLE
+    bool "Music: internet radio and audio links on the speaker"
+    default y
+    depends on APP_VOICE_ENABLE
+    help
+        cap_music (main/voice/cap_music.c): the voice assistant's music_play /
+        music_stop, POST /v1/voice {"music":...} and the skills' music_play play
+        internet radio or an audio link (MP3, AAC, M4A, FLAC, WAV) through
+        Espressif's esp_audio_simple_player. Off: none of that is built (the
+        player, its pipeline and the decoders, ~300 KB of firmware, which runs
+        from PSRAM: ~300 KB more free PSRAM), and a request for music answers
+        "music is off in this firmware". Voice itself is unchanged.
+
 config APP_VOICE_OTA_URL
     string "Voice gateway provisioning URL"
     default "http://35.220.215.160:8000/xiaozhi/ota/"
@@ -971,4 +984,4 @@ config ESP_BOARD_DEV_LCD_TOUCH_SUB_I2C_SUPPORT
 
 endmenu
 
-endmenu
+endmenu

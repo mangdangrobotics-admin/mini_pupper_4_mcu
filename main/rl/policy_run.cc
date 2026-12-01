@@ -60,6 +60,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -75,6 +76,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
+#include "fs/littlefs_manager.h"
 #include "policy_core.h"
 #include "robot/driver_board.h"
 #include "robot/robot.h"
@@ -586,6 +588,24 @@ void finish(const char *why, bool limp_first)
     set_state(MPX_POLICY_IDLE);
     const bool audio_release_queued = release_audio_hold();
     ESP_LOGW(TAG, "run ended: %s", why);
+    {
+        /* the run's timing, every run: a late step is one whose 5 ms tick (or more) came late */
+        portENTER_CRITICAL(&s_mux);
+        const unsigned steps = s_st.steps, late = s_st.late_steps, tick = s_st.tick_us_max;
+        const unsigned net = s_st.forward_us_max, ex = s_st.exchange_us_max;
+        portEXIT_CRITICAL(&s_mux);
+        if (steps) {
+            const unsigned pct10 = (late * 1000u + steps / 2) / steps;
+            const char *verdict = late == 0 ? "on time" : pct10 <= 10 ? "OK" : "too many late";
+            if (late == 0 || pct10 <= 10) {
+                ESP_LOGI(TAG, "timing: %u steps, %u late (%u.%u%%, %s); slowest tick %u us (network %u, servos %u)",
+                         steps, late, pct10 / 10, pct10 % 10, verdict, tick, net, ex);
+            } else {
+                ESP_LOGW(TAG, "timing: %u steps, %u late (%u.%u%%, %s); slowest tick %u us (network %u, servos %u)",
+                         steps, late, pct10 / 10, pct10 % 10, verdict, tick, net, ex);
+            }
+        }
+    }
     if (save && !audio_release_queued) xTaskNotifyGive(s_after);
 }
 
@@ -2507,6 +2527,22 @@ bool custom_present()
     return v == 1;
 }
 
+/* The loaded walk let go (its weight copies, scratch and owned file): idle only, under policy_lock. Its blocks sit
+ * in the middle of the PSRAM a new file needs in one piece (a remove then an install again: 896 KB free in one
+ * block at the first install, 384 KB at the second, for a 385 KB file). mpx_policy_select loads a built-in again
+ * when the new one fails after this. */
+void unload_walk()
+{
+    free_blocks(s_int_blk);
+    if (s_work) heap_caps_free(s_work);
+    if (s_file_owned && s_file) heap_caps_free(const_cast<uint8_t *>(s_file));
+    s_work = nullptr;
+    s_file = nullptr;
+    s_file_owned = false;
+    s_file_len = 0;
+    std::memset(&s_net, 0, sizeof(s_net));
+}
+
 /* The uploaded file read into its own 16-byte aligned block (PSRAM when it fits; pol_parse reads the floats in
  * place) and install()ed from there, as a built-in is: checked, placed and self-tested, the current policy kept on
  * a failure. install() owns the block on success. */
@@ -2527,10 +2563,19 @@ esp_err_t policy_load_custom(int bits, char *why, int why_len)
         return ESP_ERR_INVALID_ARG;
     }
     void *p = heap_caps_aligned_alloc(16, static_cast<size_t>(len), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p && s_net.h && s_state == MPX_POLICY_IDLE) {
+        // Not in one piece: the loaded walk let go (its blocks join the free space), then again
+        ESP_LOGW(TAG, "no %ld KB in one piece (largest %u KB): unloading the current walk to make room", (len + 1023) / 1024,
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+        unload_walk();
+        p = heap_caps_aligned_alloc(16, static_cast<size_t>(len), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (!p) p = heap_caps_aligned_alloc(16, static_cast<size_t>(len), MALLOC_CAP_8BIT);
     if (!p) {
         std::fclose(f);
-        std::snprintf(why, why_len, "out of memory for the uploaded policy (%ld bytes)", len);
+        std::snprintf(why, why_len, "not enough free memory in one piece for the policy (%ld KB; largest %u KB)",
+                      (len + 1023) / 1024,
+                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
         return ESP_ERR_NO_MEM;
     }
     const size_t got = std::fread(p, 1, static_cast<size_t>(len), f);
@@ -2927,11 +2972,43 @@ void log_summary()
  * custom_present() for why not the file system). -1: not looked up yet. */
 std::atomic<int> s_log_file_present{-1};
 
+/* Why the last run's or get-up's log could not be saved to flash ("" when it was): the status's "log_error". */
+std::atomic<const char *> s_log_error{""};
+
+/* A log is written to <dest>.tmp, then checked (every write, the flush, the close: LittleFS writes its last block at
+ * the close) and renamed over <dest>. A full storage keeps no cut log: the temporary file goes, and so does the
+ * previous run's log, which would otherwise pass for this run's after a reboot. */
+FILE *open_save(const char *dest, char *tmp, size_t n)
+{
+    std::snprintf(tmp, n, "%s.tmp", dest);
+    FILE *f = std::fopen(tmp, "w");
+    if (!f) ESP_LOGW(TAG, "could not save %s (%s)", dest, std::strerror(errno));
+    return f;
+}
+
+bool finish_save(FILE *f, const char *tmp, const char *dest)
+{
+    bool ok = std::fflush(f) == 0 && !std::ferror(f);
+    if (std::fclose(f) != 0) ok = false;
+    if (ok && std::rename(tmp, dest) != 0) {
+        std::remove(dest);
+        ok = std::rename(tmp, dest) == 0;
+    }
+    if (!ok) {
+        std::remove(tmp);
+        std::remove(dest);
+        ESP_LOGW(TAG, "could not save %s: storage full? (%u KB free); the log stays readable until the next run",
+                 dest, static_cast<unsigned>(fs::free_bytes() / 1024));
+    }
+    return ok;
+}
+
 void save_log_file()
 {
-    FILE *f = std::fopen(LOG_FILE, "w");
+    char tmp[48];
+    FILE *f = open_save(LOG_FILE, tmp, sizeof(tmp));
     if (!f) {
-        ESP_LOGW(TAG, "could not save the run log to %s", LOG_FILE);
+        s_log_error.store("storage full: the run log was not saved to flash");
         return;
     }
     std::fputs(mpx_policy_log_header(), f);
@@ -2943,8 +3020,13 @@ void save_log_file()
         std::fputs(line, f);
         std::fputc('\n', f);
     }
-    std::fclose(f);
+    if (!finish_save(f, tmp, LOG_FILE)) {
+        s_log_file_present.store(0);
+        s_log_error.store("storage full: the run log was not saved to flash");
+        return;
+    }
     s_log_file_present.store(1);
+    s_log_error.store("");
     ESP_LOGI(TAG, "run log saved: %s (%u steps)", LOG_FILE, static_cast<unsigned>(i));
 }
 
@@ -2981,9 +3063,10 @@ void save_getup_file()
         ESP_LOGW(TAG, "  %-9s | %6.1f / %6.1f deg   | %+5.0f..%+5.0f deg  | %+5.0f..%+5.0f deg    | %5d", NAMES[i],
                  n ? sum / n : 0.0, mx, a, b, c, d, cmx);
     }
-    FILE *f = std::fopen(GU_LOG_FILE, "w");
+    char tmp[48];
+    FILE *f = open_save(GU_LOG_FILE, tmp, sizeof(tmp));
     if (!f) {
-        ESP_LOGW(TAG, "could not save the get-up log to %s", GU_LOG_FILE);
+        s_log_error.store("storage full: the get-up log was not saved to flash");
         return;
     }
     std::fprintf(f, "# get-up log of %s, %u steps of 20 ms; dd = AT32 units, 10 per degree\n", s_gu_name,
@@ -3015,7 +3098,10 @@ void save_getup_file()
         for (int i = 0; i < 12; ++i) std::fprintf(f, ",%d", static_cast<int>(g.cur[i]));
         std::fputc('\n', f);
     }
-    std::fclose(f);
+    if (!finish_save(f, tmp, GU_LOG_FILE)) {
+        s_log_error.store("storage full: the get-up log was not saved to flash");
+        return;
+    }
     ESP_LOGW(TAG, "get-up log saved: %s (GET /v1/policy/getup_log)", GU_LOG_FILE);
 }
 
@@ -3191,6 +3277,11 @@ extern "C" const char *mpx_policy_getup_log_file(void)
 extern "C" bool mpx_policy_log_saving(void)
 {
     return s_saving;
+}
+
+extern "C" const char *mpx_policy_log_error(void)
+{
+    return s_log_error.load();
 }
 
 // ── public API ──────────────────────────────────────────────────────────
@@ -3709,7 +3800,16 @@ extern "C" esp_err_t mpx_policy_select(const char *id, char *why, int why_len)
     s_builtin_sel = k;
     // install() keeps the old policy until the new one is placed and self-tested.
     if (e == ESP_OK) e = policy_load_builtin(s_bits, why, why_len);
-    if (e != ESP_OK) {
+    if (e != ESP_OK && !fresh && !s_net.h) {
+        // The walk was unloaded to make room (policy_load_custom) and the new one failed: a built-in again
+        s_builtin_sel = default_builtin_index();
+        char why2[96];
+        if (policy_load_builtin(s_bits, why2, sizeof(why2)) == ESP_OK) {
+            ESP_LOGW(TAG, "'%s' refused; the built-in walk '%s' is loaded again", id, BUILTINS[s_builtin_sel].id);
+        } else {
+            ESP_LOGE(TAG, "'%s' refused, and the built-in walk did not load again: %s", id, why2);
+        }
+    } else if (e != ESP_OK) {
         s_builtin_sel = old;
         if (fresh) {
             policy_init_rollback();

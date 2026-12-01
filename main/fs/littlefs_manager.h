@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -22,15 +23,39 @@ bool init_littlefs();
  */
 void deinit_littlefs();
 
+/** Space kept free for LittleFS itself (copy-on-write metadata, the directory blocks): a write that would leave
+ * less is refused up front. */
+constexpr std::size_t RESERVE_BYTES = 32 * 1024;
+
+/** The reason write_file() gives for a full storage (an HTTP handler answers it with 507 Insufficient Storage). */
+inline constexpr char WRITE_NO_ROOM[] = "storage full";
+
+/** Whether a write_file() reason is WRITE_NO_ROOM (compare the text: a string's address may differ per file). */
+inline bool is_no_room(const char *why) { return why && std::strcmp(why, WRITE_NO_ROOM) == 0; }
+
 /**
- * @brief Write data to a file, creating/overwriting it.
+ * @brief Write data to a file, creating or replacing it, safely.
+ *
+ * Written to "<path>.tmp", checked (every byte, the flush, the close), then
+ * renamed over the file: a full or failing storage keeps the old file whole.
+ * Refused up front when the storage would keep less than RESERVE_BYTES.
  *
  * @param path  Absolute path within the LittleFS mount (e.g. "/skill.wasm").
  * @param data  Pointer to the data buffer.
  * @param len   Number of bytes to write.
+ * @param why   Optional: set to the reason on failure (WRITE_NO_ROOM when the storage is full).
+ * @param check_room  Check the free space first (walks the file system, ~tens of ms). False for a bulk copy
+ *              that checked once for all its files; a write that runs out still fails safely.
  * @return true on success.
  */
-bool write_file(const char *path, const void *data, std::size_t len);
+bool write_file(const char *path, const void *data, std::size_t len, const char **why = nullptr,
+                bool check_room = true);
+
+/** Free bytes on the storage partition (0 when unknown). Walks the file system: not for a real-time task. */
+std::size_t free_bytes();
+
+/** Whether @p bytes fit and still leave RESERVE_BYTES free (true when the size cannot be read). */
+bool has_room(std::size_t bytes);
 
 /**
  * @brief Read an entire file into memory.

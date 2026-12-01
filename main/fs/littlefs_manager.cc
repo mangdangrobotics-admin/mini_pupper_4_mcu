@@ -53,27 +53,68 @@ void deinit_littlefs()
 	}
 }
 
-bool write_file(const char *path, const void *data, std::size_t len)
+std::size_t free_bytes()
 {
-	// Build full path
-	char full_path[320];
-	std::snprintf(full_path, sizeof(full_path), "%s%s", MOUNT_POINT, path);
+	std::size_t total = 0, used = 0;
+	if (esp_littlefs_info(PARTITION_LABEL, &total, &used) != ESP_OK || used > total) return 0;
+	return total - used;
+}
 
-	FILE *f = fopen(full_path, "wb");
-	if (!f) {
-		ESP_LOGE(TAG, "Failed to open '%s' for writing", full_path);
+bool has_room(std::size_t bytes)
+{
+	std::size_t total = 0, used = 0;
+	if (esp_littlefs_info(PARTITION_LABEL, &total, &used) != ESP_OK) return true;   // unknown: let the write decide
+	return used <= total && total - used >= bytes + RESERVE_BYTES;
+}
+
+/* Written to <path>.tmp, checked (every byte, the flush, the close), then renamed over <path>: a full or failing
+ * storage leaves the old file as it was, never a cut one. The new file needs room next to the old one until the
+ * rename. */
+bool write_file(const char *path, const void *data, std::size_t len, const char **why, bool check_room)
+{
+	const char *dummy = nullptr;
+	const char *&reason = why ? *why : dummy;
+	reason = nullptr;
+	char full_path[320];
+	char tmp_path[328];
+	std::snprintf(full_path, sizeof(full_path), "%s%s", MOUNT_POINT, path);
+	std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", full_path);
+
+	if (check_room && !has_room(len)) {
+		ESP_LOGW(TAG, "Not writing '%s' (%zu bytes): storage full (%zu kB free)", full_path, len,
+				 free_bytes() / 1024);
+		reason = WRITE_NO_ROOM;
 		return false;
 	}
 
-	const size_t written = fwrite(data, 1, len, f);
-	const int write_errno = errno;
-	fclose(f);
+	FILE *f = fopen(tmp_path, "wb");
+	if (!f) {
+		ESP_LOGE(TAG, "Failed to open '%s' for writing (%s)", tmp_path, std::strerror(errno));
+		reason = errno == ENOSPC ? WRITE_NO_ROOM : "cannot create the file";
+		return false;
+	}
 
-	if (written != len) {
+	const size_t written = len ? fwrite(data, 1, len, f) : 0;
+	int write_errno = errno;
+	bool ok = written == len && fflush(f) == 0 && !ferror(f);
+	if (!ok && write_errno == 0) write_errno = errno;
+	if (fclose(f) != 0) {
+		if (ok) write_errno = errno;
+		ok = false;
+	}
+	if (!ok) {
 		size_t total = 0, used = 0;
 		(void)esp_littlefs_info(PARTITION_LABEL, &total, &used);
-		ESP_LOGE(TAG, "Short write to '%s': %zu/%zu bytes (%s; storage %zu of %zu kB used)",
+		ESP_LOGE(TAG, "Short write to '%s': %zu/%zu bytes (%s; storage %zu of %zu kB used); the old file is kept",
 				 full_path, written, len, std::strerror(write_errno), used / 1024, total / 1024);
+		unlink(tmp_path);
+		reason = (write_errno == ENOSPC || total - used < RESERVE_BYTES) ? WRITE_NO_ROOM : "the write failed";
+		return false;
+	}
+	if (rename(tmp_path, full_path) != 0) {
+		ESP_LOGE(TAG, "Failed to replace '%s' (%s); the old file is kept", full_path, std::strerror(errno));
+		unlink(tmp_path);
+		reason = "cannot replace the file";
 		return false;
 	}
 

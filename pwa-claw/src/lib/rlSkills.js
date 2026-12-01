@@ -1,8 +1,9 @@
 /**
  * RL skills: policies trained in simulation (walks, one-shot motions, get-ups) that run on the robot's own
- * ESP32-S3 (firmware main/rl/, GET/POST /v1/policy). Unlike Web and Move
- * skills they are not downloaded: each one names a policy built into the
- * firmware (main/rl/policies/), and the Store shows whether this robot has it.
+ * ESP32-S3 (firmware main/rl/, GET/POST /v1/policy). The ones listed here are
+ * built into the firmware (main/rl/policies/), and the Store shows whether this
+ * robot has them; RL skills published in the Store are installed from it
+ * (rlStore.js) and run as the robot's "custom" skill.
  *
  *   policy   the firmware's built-in id (GET /v1/policy "builtins")
  *   robot    the robot it was trained for ("sku1" | "sku2")

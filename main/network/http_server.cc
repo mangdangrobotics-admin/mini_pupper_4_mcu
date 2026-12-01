@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 
+#include "cJSON.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_http_server.h"
@@ -43,6 +45,7 @@
 #include "robot/robot.h"
 #include "robot/driver_board.h"
 #include "robot/battery.h"
+#include "util/health.h"
 #include "util/sys_monitor.h"
 #include "util/trace_ring.h"
 #include "voice/voice_glue.h"
@@ -803,15 +806,38 @@ static esp_err_t api_fs_read(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* A write refused or failed: 507 Insufficient Storage with the free space when the storage is full, else 500. */
+static esp_err_t reply_write_failed(httpd_req_t *req, const char *why)
+{
+    if (fs::is_no_room(why)) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "storage full: %u KB free on the robot; delete something and try again",
+                      static_cast<unsigned>(fs::free_bytes() / 1024));
+        httpd_resp_set_status(req, "507 Insufficient Storage");
+        httpd_resp_send(req, msg, -1);
+    } else {
+        httpd_resp_set_status(req, "500 Server Error");
+        httpd_resp_send(req, why ? why : "write failed", -1);
+    }
+    return ESP_OK;
+}
+
 /* GET /v1/fs/info — filesystem stats */
 static esp_err_t api_fs_info(httpd_req_t *req)
 {
     std::size_t total = 0, used = 0;
     fs::stats(total, used);
+    const std::size_t free_b = used <= total ? total - used : 0;
+    const unsigned pct = total ? static_cast<unsigned>((static_cast<unsigned long long>(used) * 100 + total / 2) / total)
+                               : 0;
+    const bool full = free_b < util::HEALTH_STORAGE_FULL_FREE;
+    const bool low = full || free_b < util::HEALTH_STORAGE_LOW_FREE || pct >= util::HEALTH_STORAGE_LOW_PCT;
 
-    char json[128];
+    /* total / used as ever; free, used_pct and the warning (null, "storage_low", "storage_full") for the app */
+    char json[160];
     std::snprintf(json, sizeof(json),
-                  "{\"total\":%zu,\"used\":%zu}", total, used);
+                  "{\"total\":%zu,\"used\":%zu,\"free\":%zu,\"used_pct\":%u,\"warning\":%s}", total, used,
+                  free_b, pct, full ? "\"storage_full\"" : (low ? "\"storage_low\"" : "null"));
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, json, -1);
@@ -938,10 +964,9 @@ static esp_err_t api_fs_write(httpd_req_t *req)
         return ESP_OK;
     }
 
-    if (!fs::write_file(file_path.c_str(), content.data(), content.size())) {
-        httpd_resp_set_status(req, "500 Server Error");
-        httpd_resp_send(req, "write failed", -1);
-        return ESP_OK;
+    const char *why = nullptr;
+    if (!fs::write_file(file_path.c_str(), content.data(), content.size(), &why)) {
+        return reply_write_failed(req, why);
     }
     if (file_path.size() >= 5) {
         const std::string ext = file_path.substr(file_path.size() - 5);
@@ -979,7 +1004,13 @@ static esp_err_t api_skills_upload(httpd_req_t *req)
         return ESP_OK;
     }
 
-    auto *data = new uint8_t[content_len];
+    /* malloc, not new: with C++ exceptions off a failed new aborts (the robot reboots); 256 KB may not be there */
+    auto *data = static_cast<uint8_t *>(std::malloc(content_len));
+    if (!data) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "out of memory for the upload; try again", -1);
+        return ESP_OK;
+    }
     size_t total_read = 0;
 
     while (total_read < content_len) {
@@ -990,7 +1021,7 @@ static esp_err_t api_skills_upload(httpd_req_t *req)
     }
 
     if (total_read != content_len) {
-        delete[] data;
+        std::free(data);
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_send(req, "read error", -1);
         return ESP_OK;
@@ -998,18 +1029,18 @@ static esp_err_t api_skills_upload(httpd_req_t *req)
 
     // Write to LittleFS
     std::string fs_path = "/" + filename;
-    if (fs::write_file(fs_path.c_str(), data, total_read)) {
+    const char *why = nullptr;
+    if (fs::write_file(fs_path.c_str(), data, total_read, &why)) {
         ESP_LOGI(TAG, "Uploaded %s (%zu bytes)", filename.c_str(), total_read);
         skills::rescan();          // pick up its manifest (provides_gait etc.)
         std::string resp = "{\"ok\":true,\"path\":\"" + filename + "\"}";
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, resp.c_str(), resp.size());
     } else {
-        httpd_resp_set_status(req, "500 Server Error");
-        httpd_resp_send(req, "write failed", -1);
+        reply_write_failed(req, why);
     }
 
-    delete[] data;
+    std::free(data);
     return ESP_OK;
 }
 
@@ -1492,6 +1523,53 @@ static esp_err_t api_agent_permissions_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* POST /v1/agent/permissions/grant — the files of a download the person just asked for.
+ *
+ * {"paths":["/skills/give_paw.wasm",...],"ttl_s":120}: for ttl_s seconds (1-300), a script's write or delete of
+ * exactly these paths is approved without the permission prompt (network::grant_writes). The Store sends the
+ * files its download steps write when the person presses Download, so the install does not wait on a prompt
+ * the app may not be connected to show. {"paths":[]} clears the list. Up to 8 paths.
+ * -> {"ok":true,"granted":n} | 400 with the reason. */
+static esp_err_t api_agent_permissions_grant(httpd_req_t *req)
+{
+    char buf[1024] = {};
+    if (req->content_len <= 0 || req->content_len >= sizeof(buf)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "expected {\"paths\":[...],\"ttl_s\":n} under 1 KB", -1);
+        return ESP_OK;
+    }
+    int got = 0;
+    while (got < static_cast<int>(req->content_len)) {
+        const int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    buf[got] = 0;
+    cJSON *root = cJSON_Parse(buf);
+    const cJSON *arr = root ? cJSON_GetObjectItem(root, "paths") : nullptr;
+    const cJSON *ttl = root ? cJSON_GetObjectItem(root, "ttl_s") : nullptr;
+    const char *paths[network::PERM_GRANT_MAX];
+    int n = 0;
+    bool bad = !cJSON_IsArray(arr) || cJSON_GetArraySize(arr) > network::PERM_GRANT_MAX;
+    for (const cJSON *it = bad ? nullptr : arr->child; it; it = it->next) {
+        if (!cJSON_IsString(it)) { bad = true; break; }
+        paths[n++] = it->valuestring;
+    }
+    const uint32_t ttl_s = cJSON_IsNumber(ttl) ? static_cast<uint32_t>(ttl->valuedouble) : 120;
+    const int granted = bad ? -1 : network::grant_writes(paths, n, ttl_s);
+    cJSON_Delete(root);
+    if (granted < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "paths: up to 8 file paths on the robot (no \"..\"), ttl_s 1-300", -1);
+        return ESP_OK;
+    }
+    char resp[48];
+    std::snprintf(resp, sizeof(resp), R"({"ok":true,"granted":%d})", granted);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, -1);
+    return ESP_OK;
+}
+
 /* /v1/settings/control-scheme — controller preference shared by every
  * browser connected to this robot. NVS makes it survive reboots and avoids
  * different phones silently selecting different controller behaviour. */
@@ -1619,7 +1697,7 @@ static esp_err_t api_robot_status(httpd_req_t *req)
 
     ESP_LOGI(TAG, "GET  /v1/robot/status  mode=%s", gait_cmd_to_name(cmd));
 
-    char resp[512];
+    char resp[640];
     int n = std::snprintf(resp, sizeof(resp),
         R"({"mode":"%s")"
         R"(,"config":{"period":%d,"height":%d,"up_height":%d,"stride":%d,"tilt":%d,"sg_speed":%d})"
@@ -1632,8 +1710,17 @@ static esp_err_t api_robot_status(httpd_req_t *req)
                            robot::get_offset(i), (i < 12) ? "," : "");
     }
     /* mpv2's field: "standalone", "monitor" or "slave" (the Raspberry Pi link). */
-    n += std::snprintf(resp + n, sizeof(resp) - n, R"(],"pi_link":"%s"})",
+    n += std::snprintf(resp + n, sizeof(resp) - n, R"(],"pi_link":"%s")",
                        pi_link::state_str());
+    /* The health warnings (util/health.h), for the app's banner: [] when all is well */
+    {
+        const util::Health h = util::health_get();
+        n += std::snprintf(resp + n, sizeof(resp) - n, R"(,"warnings":[%s%s%s%s%s]})",
+                           h.storage_full ? R"("storage_full")" : "",
+                           h.storage_low && !h.storage_full ? R"("storage_low")" : "",
+                           (h.storage_low && h.ram_low) ? "," : "",
+                           h.ram_low ? R"("ram_low")" : "", "");
+    }
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, -1);
@@ -2345,6 +2432,19 @@ static esp_err_t api_system_stats(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* GET /v1/system/health — storage and RAM, and the warnings (storage_low, storage_full, ram_low); see
+ * util/health.h. The last sample of the health task (every 10 s): no file-system walk in this request. */
+static esp_err_t api_system_health(httpd_req_t *req)
+{
+    char body[512];
+    const std::size_t n = util::health_json(body, sizeof(body));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!n) return httpd_resp_send_500(req);
+    httpd_resp_send(req, body, n);
+    return ESP_OK;
+}
+
 /* GET /v1/wifi/scan — networks the robot can hear, strongest first.
  *
  * {"ok":true,"networks":[{"ssid","rssi","bars":1..3,"secure":bool,"enterprise":bool},...]}
@@ -2537,9 +2637,12 @@ static esp_err_t api_lua_enqueue(httpd_req_t *req)
     static int enqueue_seq = 0;
     char path[64];
     std::snprintf(path, sizeof(path), "/lua/_deploy_%d.lua", enqueue_seq++);
-    if (!fs::write_file(path, script.data(), script.size())) {
-        httpd_resp_set_status(req, "500 Server Error");
-        httpd_resp_send(req, R"({"ok":false,"error":"Failed to save script"})", -1);
+    const char *why = nullptr;
+    if (!fs::write_file(path, script.data(), script.size(), &why)) {
+        const bool full = fs::is_no_room(why);
+        httpd_resp_set_status(req, full ? "507 Insufficient Storage" : "500 Server Error");
+        httpd_resp_send(req, full ? R"({"ok":false,"error":"storage full: delete something on the robot"})"
+                                  : R"({"ok":false,"error":"Failed to save script"})", -1);
         return ESP_OK;
     }
 
@@ -2763,12 +2866,18 @@ static esp_err_t api_lua_save(httpd_req_t *req)
     }
 
     std::string path = "/lua/" + name;
-    bool ok = fs::write_file(path.c_str(), code.data(), code.size());
+    const char *why = nullptr;
+    bool ok = fs::write_file(path.c_str(), code.data(), code.size(), &why);
 
-    char resp[256];
-    std::snprintf(resp, sizeof(resp),
-                  R"({"ok":%s,"path":"%s"})", ok ? "true" : "false",
-                  json_escape(path).c_str());
+    /* 200 either way (the app reads "ok"); "error" says why, the old file is kept */
+    char resp[320];
+    if (ok) {
+        std::snprintf(resp, sizeof(resp), R"({"ok":true,"path":"%s"})", json_escape(path).c_str());
+    } else {
+        std::snprintf(resp, sizeof(resp), R"({"ok":false,"path":"%s","error":"%s"})", json_escape(path).c_str(),
+                      fs::is_no_room(why) ? "storage full: delete something on the robot"
+                                               : (why ? why : "write failed"));
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, -1);
     return ESP_OK;
@@ -2936,7 +3045,12 @@ static esp_err_t api_gateway_config(httpd_req_t *req)
  *
  * URI translation rules:
  *   /v1/marketplace/skills[/...]        -> /v1/skills[/...]
+ *   /v1/marketplace/storefront[/...]    -> /v1/storefront[/...]   (curated rails, e.g. ?type=RL&robot=sku1)
  *   /v1/marketplace/robot/skills[/...]  -> /v1/robots/{uuid}/skills[/...]
+ *
+ * An RL policy download, /v1/marketplace/skills/{id}/versions/{v}/artifact, is binary (.mpxp): sent on with
+ * the gateway's Content-Type, never cached, and with ?robot_uuid=<this robot> added when the app did not give
+ * one (the gateway allows the download to a robot with an enabled assignment).
  */
 /* ── Marketplace GET response cache ──────────────────────────────
  * Serving repeated marketplace polls from a short-lived cache avoids one
@@ -3021,6 +3135,7 @@ static esp_err_t api_marketplace_proxy(httpd_req_t *req)
 
     const char *prefix_skills = "/v1/marketplace/skills";
     const char *prefix_orders = "/v1/marketplace/orders";
+    const char *prefix_store  = "/v1/marketplace/storefront";
     const char *prefix_robot  = "/v1/marketplace/robot/";
 
     if (std::strncmp(uri, prefix_robot, std::strlen(prefix_robot)) == 0) {
@@ -3039,10 +3154,20 @@ static esp_err_t api_marketplace_proxy(httpd_req_t *req)
     } else if (std::strncmp(uri, prefix_orders, std::strlen(prefix_orders)) == 0) {
         // /v1/marketplace/orders[/...] → /v1/orders[/...]  (checkout order polls)
         target_path = std::string("/v1/") + (uri + 16);
+    } else if (std::strncmp(uri, prefix_store, std::strlen(prefix_store)) == 0) {
+        // /v1/marketplace/storefront[/...] → /v1/storefront[/...]
+        target_path = std::string("/v1/") + (uri + 16);
     } else {
         httpd_resp_set_status(req, "404 Not Found");
         httpd_resp_send(req, "unknown marketplace path", -1);
         return ESP_OK;
+    }
+
+    // ── An RL policy download: binary, and this robot's id for the gateway's assignment check ──
+    const bool is_artifact = target_path.find("/artifact") != std::string::npos;
+    if (is_artifact && target_path.find("robot_uuid=") == std::string::npos) {
+        target_path += (target_path.find('?') == std::string::npos ? "?robot_uuid=" : "&robot_uuid=");
+        target_path += mpx_identity_robot_id();
     }
 
     // ── Read request body if present ──────────────────────────
@@ -3072,7 +3197,7 @@ static esp_err_t api_marketplace_proxy(httpd_req_t *req)
 
     // Order-status polls must NOT be cached — the PWA polls every couple of
     // seconds and a stale "pending" body would delay the owned→paid flip.
-    const bool cacheable = is_get &&
+    const bool cacheable = is_get && !is_artifact &&
         std::strncmp(target_path.c_str(), "/v1/orders", 10) != 0;
 
     // ── Serve GETs from the short-lived cache (no proxy socket) ──
@@ -3101,20 +3226,101 @@ static esp_err_t api_marketplace_proxy(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* An RL policy download (.mpxp, up to 2 MB) relayed from the gateway to the app as it arrives, in pieces of up
+ * to 4 KB: the robot never holds the file (holding it whole ran it out of memory and rebooted it), and the
+ * app's progress moves with the download. */
+struct ArtifactRelay {
+    httpd_req_t *req;
+    std::string ctype;
+    char buf[4096];
+    size_t used = 0;
+    bool started = false;
+    bool failed = false;
+};
+
+static bool relay_head(void *ctx, int, const char *ctype, long)
+{
+    auto *r = static_cast<ArtifactRelay *>(ctx);
+    r->ctype = (ctype && *ctype) ? ctype : "application/octet-stream";
+    httpd_resp_set_type(r->req, r->ctype.c_str());
+    httpd_resp_set_hdr(r->req, "X-Content-Type-Options", "nosniff");
+    httpd_resp_set_hdr(r->req, "Cache-Control", "no-store");
+    r->started = true;
+    return true;
+}
+
+static bool relay_data(void *ctx, const char *data, size_t len)
+{
+    auto *r = static_cast<ArtifactRelay *>(ctx);
+    while (len) {
+        const size_t k = std::min(len, sizeof(r->buf) - r->used);
+        std::memcpy(r->buf + r->used, data, k);
+        r->used += k;
+        data += k;
+        len -= k;
+        if (r->used == sizeof(r->buf)) {
+            if (httpd_resp_send_chunk(r->req, r->buf, r->used) != ESP_OK) {   // the app went away
+                r->failed = true;
+                return false;
+            }
+            r->used = 0;
+        }
+    }
+    return true;
+}
+
+static void mpx_proxy_stream(httpd_req_t *req, const std::string &target_path)
+{
+    // On the heap: the proxy workers have 8 KB stacks, and the relay's buffer is 4 KB
+    std::unique_ptr<ArtifactRelay> owned(new (std::nothrow) ArtifactRelay{});
+    if (!owned) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "out of memory for the download; try again", -1);
+        return;
+    }
+    ArtifactRelay &relay = *owned;
+    relay.req = req;
+    GatewaySink sink{ &relay, relay_head, relay_data };
+    bool ok = false;
+    std::string error_body = gateway_request("GET", target_path.c_str(), "", ok, nullptr, &sink);
+    if (relay.started) {
+        if (!relay.failed && relay.used) httpd_resp_send_chunk(req, relay.buf, relay.used);
+        if (!relay.failed) httpd_resp_send_chunk(req, nullptr, 0);
+        ESP_LOGI(TAG, "Marketplace proxy: streamed %s%s", target_path.c_str(), relay.failed ? " (the app left)" : "");
+        return;
+    }
+    httpd_resp_set_status(req, "502 Bad Gateway");
+    if (error_body.empty()) {
+        httpd_resp_send(req, "gateway unreachable", -1);
+    } else {
+        ESP_LOGW(TAG, "Gateway refused %s: %.*s", target_path.c_str(), (int)std::min(error_body.size(), size_t(256)),
+                 error_body.c_str());
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, error_body.data(), error_body.size());
+    }
+}
+
 /* Proxy one request to the gateway and send the answer on `req` (the server's
  * request, or an async copy from a proxy worker). */
 static void mpx_proxy_forward(httpd_req_t *req, const char *method_str, const std::string &target_path,
                               const std::string &body, bool cacheable)
 {
+    if (std::strcmp(method_str, "GET") == 0 && target_path.find("/artifact") != std::string::npos) {
+        mpx_proxy_stream(req, target_path);
+        return;
+    }
     const char *uri = req->uri;
     bool ok = false;
-    std::string resp_body = gateway_request(method_str, target_path.c_str(), body, ok);
+    std::string content_type;
+    std::string resp_body = gateway_request(method_str, target_path.c_str(), body, ok, &content_type);
+    /* JSON as ever; a binary answer (an .mpxp artifact) keeps the gateway's type and is never cached */
+    const bool json = content_type.empty() || content_type.find("json") != std::string::npos;
 
     ESP_LOGI(TAG, "Marketplace proxy [socketfix-v15]: %s %s → %s (ok=%d, body=%zu bytes)",
              method_str, uri, target_path.c_str(), ok, resp_body.size());
 
     // Cache successful GET responses so repeated polls don't re-proxy.
-    if (cacheable && ok && !resp_body.empty()) {
+    if (cacheable && json && ok && !resp_body.empty()) {
         mpx_cache_put(target_path, resp_body);
     }
 
@@ -3135,8 +3341,14 @@ static void mpx_proxy_forward(httpd_req_t *req, const char *method_str, const st
         return;
     }
 
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, resp_body.c_str(), resp_body.size());
+    if (json) {
+        httpd_resp_set_type(req, "application/json");
+    } else {
+        httpd_resp_set_type(req, content_type.c_str());
+        httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    }
+    httpd_resp_send(req, resp_body.data(), resp_body.size());
 }
 
 /* ── Marketplace proxy workers ─────────────────────────────────
@@ -3351,7 +3563,7 @@ bool start_http_server()
     // marketplace and the PWA catch-all). Keep twelve spare slots: each slot
     // is only a pointer, while one short silently drops the last routes.
     // See the note on register_uri() - this number is load-bearing.
-    config.max_uri_handlers = 125;   // +1: POST /v1/policy/upload (http_policy.cc); +2: POST /v1/robot/look and /attitude (GET now reads); +1: GET /v1/robot/telemetry
+    config.max_uri_handlers = 129;   // +2: GET/POST /v1/policy/store_install (http_policy.cc); +1: POST /v1/agent/permissions/grant; +1: GET /v1/system/health; +1: POST /v1/policy/upload (http_policy.cc); +2: POST /v1/robot/look and /attitude (GET now reads); +1: GET /v1/robot/telemetry
     // LWIP has CONFIG_LWIP_MAX_SOCKETS=20. HTTPD reserves 3 internal sockets,
     // so 12 sessions leave 5 for outbound cloud/proxy/DNS clients. The PWA can
     // hold two WebSockets while a browser opens about six HTTP connections;
@@ -3466,6 +3678,7 @@ bool start_http_server()
     register_api(s_server, "POST", "/v1/robot/power",          HTTP_POST, api_robot_power_post);
     register_api(s_server, "GET",  "/v1/agent/permissions",    HTTP_GET,  api_agent_permissions_get);
     register_api(s_server, "POST", "/v1/agent/permissions",    HTTP_POST, api_agent_permissions_post);
+    register_api(s_server, "POST", "/v1/agent/permissions/grant", HTTP_POST, api_agent_permissions_grant);
     register_api(s_server, "GET",  "/v1/settings/control-scheme", HTTP_GET,  api_control_scheme_get);
     register_api(s_server, "POST", "/v1/settings/control-scheme", HTTP_POST, api_control_scheme_post);
     register_api(s_server, "POST", "/v1/robot/config",         HTTP_POST, api_robot_config);
@@ -3496,6 +3709,7 @@ bool start_http_server()
     register_api(s_server, "GET",  "/v1/pi/status",            HTTP_GET,  api_pi_status);
     register_api(s_server, "POST", "/v1/pi/power",             HTTP_POST, api_pi_power);
     register_api(s_server, "GET",  "/v1/system/stats",         HTTP_GET,  api_system_stats);
+    register_api(s_server, "GET",  "/v1/system/health",        HTTP_GET,  api_system_health);
     register_api(s_server, "GET",  "/v1/wifi/scan",            HTTP_GET,  api_wifi_scan);
     register_api(s_server, "POST", "/v1/wifi/connect",         HTTP_POST, api_wifi_connect);
     register_api(s_server, "POST", "/v1/wifi/disconnect",      HTTP_POST, api_wifi_disconnect);

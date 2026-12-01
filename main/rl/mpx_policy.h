@@ -323,6 +323,8 @@ bool mpx_policy_log_row(size_t i, char *buf, size_t len);
  */
 const char *mpx_policy_log_file(void);
 bool mpx_policy_log_saving(void);
+/** Why the last run's (or get-up's) log could not be saved to flash, "" when it was (the status's "log_error"). */
+const char *mpx_policy_log_error(void);
 
 bool mpx_policy_active(void);
 /** The body's tilt from upright now, deg (0 standing, 180 on its back), measured as a run does; NAN without an IMU sample or a policy. */

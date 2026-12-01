@@ -100,8 +100,11 @@ export async function waitForSkillFiles(paths, {
   throw new Error("The robot did not index the skill. Check Skills or Files, then try again.");
 }
 
-/** Download and execute every deployment step, then verify the robot index. */
-export async function installMotionSkill(skillId, { deploySkill, enqueueLua, onPaths, ...waitOptions } = {}) {
+/** Download and execute every deployment step, then verify the robot index.
+ * grantWrites(paths): the person pressed Download, so the robot is told these exact files may be written
+ * without its permission prompt (POST /v1/agent/permissions/grant); cleared again at the end. An older robot
+ * without that route still prompts, and the install waits for the answer as before. */
+export async function installMotionSkill(skillId, { deploySkill, enqueueLua, onPaths, grantWrites, ...waitOptions } = {}) {
   const data = await deploySkill(skillId);
   const scripts = (data.skills || []).flatMap((entry) =>
     (entry.commands || []).map((command) => command.script).filter(Boolean),
@@ -109,8 +112,16 @@ export async function installMotionSkill(skillId, { deploySkill, enqueueLua, onP
   const paths = [...new Set(skillPathsFromScripts(scripts))];
   if (!skillRunNameFromPaths(paths)) throw new Error("Deployment did not include a motion skill file");
   await onPaths?.(paths);
-  for (const script of scripts) await enqueueLua(script);
-  await waitForSkillFiles(paths, waitOptions);
+  let granted = false;
+  if (grantWrites) {
+    try { granted = (await grantWrites(paths)) !== false; } catch { granted = false; }
+  }
+  try {
+    for (const script of scripts) await enqueueLua(script);
+    await waitForSkillFiles(paths, waitOptions);
+  } finally {
+    if (granted) { try { await grantWrites([]); } catch { /* it expires by itself */ } }
+  }
   return { paths, scripts };
 }
 

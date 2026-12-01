@@ -622,6 +622,11 @@ std::string status_json()
         char line[200];
         cap_music_describe(line, sizeof(line));
         cJSON *music = cJSON_AddObjectToObject(o, "music");
+#if CONFIG_APP_MUSIC_ENABLE
+        cJSON_AddBoolToObject(music, "available", true);
+#else
+        cJSON_AddBoolToObject(music, "available", false);   // not built (APP_MUSIC_ENABLE): the app hides it
+#endif
         cJSON_AddBoolToObject(music, "active", cap_music_active());
         cJSON_AddStringToObject(music, "title", cap_music_title());
         cJSON_AddNumberToObject(music, "level", cap_music_level());

@@ -40,7 +40,10 @@
 
 #include "network/http_policy.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +51,7 @@
 #include <cerrno>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -59,6 +63,11 @@ static const char *TAG = "http_policy";
 
 #if CONFIG_APP_POLICY_ENABLE
 
+#include "fs/littlefs_manager.h"
+#include "mbedtls/sha256.h"
+#include "mpx_identity.h"
+#include "network/marketplace_proxy.h"
+#include "util/health.h"
 #include "network/wifi_sta.h"
 #include "rl/mpx_policy.h"
 
@@ -272,6 +281,23 @@ esp_err_t status_reply(httpd_req_t *req, const char *status, const char *error)
     cJSON_AddNumberToObject(o, "log_dropped", static_cast<double>(dropped));
     cJSON_AddBoolToObject(o, "log_saving", mpx_policy_log_saving());
     cJSON_AddBoolToObject(o, "log_file", mpx_policy_log_file() != nullptr);
+    cJSON_AddStringToObject(o, "log_error", mpx_policy_log_error());
+    /* The robot's health (util/health.h, its last 10 s sample): `mpx rl status` warns from it */
+    {
+        const util::Health h = util::health_get();
+        cJSON *hj = cJSON_AddObjectToObject(o, "health");
+        if (hj && h.valid) {
+            cJSON_AddNumberToObject(hj, "storage_free", h.storage_free);
+            cJSON_AddNumberToObject(hj, "storage_total", h.storage_total);
+            cJSON_AddNumberToObject(hj, "storage_used_pct", h.storage_used_pct);
+            cJSON_AddNumberToObject(hj, "ram_free", h.ram_free);
+            cJSON_AddNumberToObject(hj, "ram_min_free", h.ram_min_free);
+            cJSON *w = cJSON_AddArrayToObject(hj, "warnings");
+            if (w && h.storage_full) cJSON_AddItemToArray(w, cJSON_CreateString("storage_full"));
+            else if (w && h.storage_low) cJSON_AddItemToArray(w, cJSON_CreateString("storage_low"));
+            if (w && h.ram_low) cJSON_AddItemToArray(w, cJSON_CreateString("ram_low"));
+        }
+    }
     cJSON_AddBoolToObject(o, "offline", s_offline);
     cJSON_AddBoolToObject(o, "last_offline", s_last_offline);
     cJSON_AddNumberToObject(o, "offline_max_s", OFFLINE_MAX_S);
@@ -538,6 +564,8 @@ esp_err_t policy_bench_handler(httpd_req_t *req)
     return send_json(req, "200 OK", o);
 }
 
+static bool store_install_busy();   // the Store install job (below)
+
 esp_err_t policy_post_handler(httpd_req_t *req)
 {
 #if CONFIG_APP_STALL_PROBE
@@ -747,9 +775,38 @@ esp_err_t policy_post_handler(httpd_req_t *req)
         if (mpx_policy_forget_getup(why, sizeof(why)) != ESP_OK) return status_reply(req, "409 Conflict", why);
         return status_reply(req, "200 OK", nullptr);
     }
+    if (strcmp(action, "custom_remove") == 0) {
+        /* The uploaded or Store skill ("custom") removed from the robot: a built-in walk loaded in its place when
+         * it was the one loaded (which frees its memory), then the file deleted. Idle only. */
+        if (s_offline || mpx_policy_active() || bench_running() || store_install_busy()) {
+            return status_reply(req, "409 Conflict", "a run, a test or an install is on");
+        }
+        char why[96] = "";
+        const char *cur = mpx_policy_builtin_current();
+        if (cur && strcmp(cur, MPX_POLICY_CUSTOM_ID) == 0) {
+            esp_err_t e = mpx_policy_select("walk", why, sizeof(why));
+            for (int i = 0; e != ESP_OK && i < mpx_policy_builtin_count(); ++i) {
+                const char *id = mpx_policy_builtin_id(i);
+                if (id && strcmp(id, MPX_POLICY_CUSTOM_ID) != 0 && strcmp(id, "walk") != 0) {
+                    e = mpx_policy_select(id, why, sizeof(why));
+                }
+            }
+            if (e != ESP_OK) return status_reply(req, "409 Conflict", why);
+        }
+        remove(MPX_POLICY_CUSTOM_FILE);
+        remove(MPX_POLICY_CUSTOM_FILE ".bak");
+        mpx_policy_custom_changed();
+        ESP_LOGI(TAG, "custom RL skill removed (%s now)", mpx_policy_builtin_current() ? mpx_policy_builtin_current() : "-");
+        const esp_err_t ie = mpx_policy_init();
+        if (ie != ESP_OK) {
+            snprintf(why, sizeof(why), "policy initialization failed: %s", esp_err_to_name(ie));
+            return status_reply(req, "503 Service Unavailable", why);
+        }
+        return status_reply(req, "200 OK", nullptr);
+    }
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "action: run | getup | climb | cmd | keepalive | stop | test | bench | weights | policy"
-                               " | getup_builtin");
+                               " | getup_builtin | custom_remove");
 }
 
 /* POST /v1/policy/upload: a policy (.mpxp, `mpx rl upload`), the raw file as the body. A walk or any skill that is
@@ -760,6 +817,62 @@ esp_err_t policy_post_handler(httpd_req_t *req)
  * MPX_POLICY_CUSTOM_FILE, then selected as "custom": the same checks, placement and self-test as a built-in, and
  * the reply is the policy state with the uploaded policy's name and robot. On a refusal the reason comes back and
  * the policy that was loaded stays. Idle only: never while a run, a get-up or a test is on. */
+static constexpr const char *PART = "/fs/rl_upload.part";
+
+/* The part file, complete and checked, put in place and loaded: a get-up becomes the robot's get-up, anything else
+ * "custom". NULL when installed; else the HTTP status for the refusal, with the reason in why. The previous file
+ * stays loaded on a refusal. Shared by the upload (POST /v1/policy/upload) and the Store install. */
+static const char *install_part_file(bool getup, size_t total, char *why, size_t why_len)
+{
+    const char *dest = getup ? MPX_POLICY_CUSTOM_GETUP_FILE : MPX_POLICY_CUSTOM_FILE;
+    /* The previous file is kept aside until the new one has loaded: a refused file is removed and the previous one
+     * put back, so "your previous skill is still there" holds after a restart too. (Renames only: no extra room.) */
+    char bak[64];
+    snprintf(bak, sizeof(bak), "%s.bak", dest);
+    remove(bak);
+    const bool had_old = rename(dest, bak) == 0;
+    bool stored = rename(PART, dest) == 0;
+    if (!getup) mpx_policy_custom_changed();   // written or gone: the status must not answer from memory
+    auto restore = [&]() {
+        remove(dest);
+        if (had_old) rename(bak, dest);
+        if (!getup) mpx_policy_custom_changed();
+    };
+    if (!stored) {
+        remove(PART);
+        restore();
+        snprintf(why, why_len, "cannot store the policy file");
+        return "500 Internal Server Error";
+    }
+    ESP_LOGI(TAG, "uploaded %s saved: %s (%u bytes)", getup ? "get-up" : "policy", dest, static_cast<unsigned>(total));
+    if (getup) {
+        /* the robot's get-up from now on: loaded and self-tested now; refused, the previous one stays */
+        if (mpx_policy_reload_getup(why, why_len) != ESP_OK) {
+            ESP_LOGW(TAG, "uploaded get-up refused: %s", why);
+            restore();
+            if (had_old) {
+                char ignore[64];
+                mpx_policy_reload_getup(ignore, sizeof(ignore));   // the previous uploaded get-up, loaded again
+            }
+            return "422 Unprocessable Entity";
+        }
+        remove(bak);
+        return nullptr;
+    }
+    if (mpx_policy_select(MPX_POLICY_CUSTOM_ID, why, why_len) != ESP_OK) {
+        ESP_LOGW(TAG, "uploaded policy refused: %s", why);
+        restore();
+        return "422 Unprocessable Entity";
+    }
+    remove(bak);
+    const esp_err_t ie = mpx_policy_init();
+    if (ie != ESP_OK) {
+        snprintf(why, why_len, "policy initialization failed: %s", esp_err_to_name(ie));
+        return "503 Service Unavailable";
+    }
+    return nullptr;
+}
+
 esp_err_t policy_upload_handler(httpd_req_t *req)
 {
     const size_t len = req->content_len;
@@ -772,7 +885,20 @@ esp_err_t policy_upload_handler(httpd_req_t *req)
     if (s_offline || mpx_policy_active() || bench_running()) {
         return status_reply(req, "409 Conflict", "a run or a test is on");
     }
-    static constexpr const char *PART = "/fs/rl_upload.part";
+    if (store_install_busy()) {
+        return status_reply(req, "409 Conflict", "an install from the Store is on");
+    }
+    remove(PART);   // a part file left by an upload cut off before a reboot
+    /* Room for the new file next to the loaded one (it replaces it only once complete): refused up front, with the
+     * free space, rather than after writing what fits. */
+    if (!fs::has_room(len)) {
+        char why[96];
+        snprintf(why, sizeof(why), "storage full: the policy needs %u KB, %u KB free (delete files on the robot)",
+                 static_cast<unsigned>((len + fs::RESERVE_BYTES + 1023) / 1024),
+                 static_cast<unsigned>(fs::free_bytes() / 1024));
+        ESP_LOGW(TAG, "upload refused: %s", why);
+        return status_reply(req, "507 Insufficient Storage", why);
+    }
     FILE *f = fopen(PART, "wb");
     char *buf = static_cast<char *>(malloc(4096));
     if (!f || !buf) {
@@ -793,49 +919,307 @@ esp_err_t policy_upload_handler(httpd_req_t *req)
         if (total == 0 && (got < 4 || memcmp(buf, "MPXP", 4) != 0)) { fail = "not a .mpxp policy file"; break; }
         if (total == 0) getup = mpx_policy_file_is_getup(buf, static_cast<size_t>(got));
         if (fwrite(buf, 1, static_cast<size_t>(got), f) != static_cast<size_t>(got)) {
-            fail = "flash full: the policy file could not be written";
+            fail = "storage full: the policy file could not be written";
             break;
         }
         total += static_cast<size_t>(got);
     }
-    fclose(f);
+    /* LittleFS writes its last block at the close: a full storage can show only here */
+    if (fclose(f) != 0 && !fail) fail = "storage full: the policy file could not be written";
     free(buf);
     if (fail) {
         remove(PART);
         ESP_LOGW(TAG, "upload refused after %u of %u bytes: %s", static_cast<unsigned>(total),
                  static_cast<unsigned>(len), fail);
-        return status_reply(req, "400 Bad Request", fail);
+        return status_reply(req, strncmp(fail, "storage full", 12) == 0 ? "507 Insufficient Storage"
+                                                                         : "400 Bad Request", fail);
     }
-    const char *dest = getup ? MPX_POLICY_CUSTOM_GETUP_FILE : MPX_POLICY_CUSTOM_FILE;
-    remove(dest);
-    const bool stored = rename(PART, dest) == 0;
-    if (!getup) mpx_policy_custom_changed();   // written or gone: the status must not answer from memory
-    if (!stored) {
-        remove(PART);
-        return status_reply(req, "500 Internal Server Error", "cannot store the policy file");
+    char why[96] = "";
+    const char *refused = install_part_file(getup, total, why, sizeof(why));
+    return status_reply(req, refused ? refused : "200 OK", refused ? why : nullptr);
+}
+
+/* ── Install from the Store: the robot downloads the policy itself ──────────────────────────────────────────
+ *
+ * POST /v1/policy/store_install {"skill_id":"user~slug","version":"1.0.0","sha256":"<64 hex>","size":n}
+ *   -> 202 with the job's status; 409 busy, 507 no room, 400 bad request.
+ * GET  /v1/policy/store_install -> {"state":"idle|downloading|verifying|installing|done|failed","received":n,
+ *   "size":n,"skill_id":"...","code":"","error":""} (code on a failure: network, store, not_owned, gone,
+ *   bad_file, no_room, busy, refused, install).
+ *
+ * A task streams GET /v1/skills/{id}/versions/{v}/artifact?robot_uuid=<this robot> from the gateway straight into
+ * the part file (and SHA-256), checks the size and the digest the app took from the Store's listing, then installs
+ * it as an upload would (install_part_file: self-tested, the old policy kept on a refusal). The file crosses the
+ * robot's Wi-Fi once, and the app only polls: a phone that sleeps or reloads does not stop it. (Relayed through the
+ * phone, it crossed three times, and a Wi-Fi stall left the download at 30 %.) */
+enum StoreState { ST_IDLE, ST_DOWNLOADING, ST_VERIFYING, ST_INSTALLING, ST_DONE, ST_FAILED };
+const char *const STORE_STATE[] = { "idle", "downloading", "verifying", "installing", "done", "failed" };
+constexpr size_t STORE_HEAD_BYTES = 640;          // the MPXP header: what mpx_policy_file_is_getup() reads
+
+struct StoreJob {
+    StoreState state = ST_IDLE;
+    size_t received = 0, size = 0;
+    char skill_id[96] = "", version[32] = "", sha256[65] = "";
+    char code[16] = "", error[128] = "";
+    // the download (the task only)
+    FILE *f = nullptr;
+    mbedtls_sha256_context sha;
+    uint8_t head[STORE_HEAD_BYTES];
+    size_t head_n = 0;
+    bool write_failed = false, too_big = false;
+};
+StoreJob s_job;
+portMUX_TYPE s_job_mux = portMUX_INITIALIZER_UNLOCKED;
+
+bool store_install_busy()
+{
+    taskENTER_CRITICAL(&s_job_mux);
+    const bool busy = s_job.state == ST_DOWNLOADING || s_job.state == ST_VERIFYING || s_job.state == ST_INSTALLING;
+    taskEXIT_CRITICAL(&s_job_mux);
+    return busy;
+}
+
+void job_set(StoreState st, const char *code = nullptr, const char *error = nullptr)
+{
+    taskENTER_CRITICAL(&s_job_mux);
+    s_job.state = st;
+    if (code) snprintf(s_job.code, sizeof(s_job.code), "%s", code);
+    if (error) snprintf(s_job.error, sizeof(s_job.error), "%s", error);
+    taskEXIT_CRITICAL(&s_job_mux);
+    if (st == ST_FAILED) {
+        ESP_LOGW(TAG, "store install of %s failed (%s): %s", s_job.skill_id, code ? code : "", error ? error : "");
     }
-    ESP_LOGI(TAG, "uploaded %s saved: %s (%u bytes)", getup ? "get-up" : "policy", dest, static_cast<unsigned>(total));
-    if (getup) {
-        /* the robot's get-up from now on: loaded and self-tested now; refused, the built-in one stays */
-        char why[96] = "";
-        if (mpx_policy_reload_getup(why, sizeof(why)) != ESP_OK) {
-            ESP_LOGW(TAG, "uploaded get-up refused: %s", why);
-            return status_reply(req, "422 Unprocessable Entity", why);
+}
+
+bool job_head(void *, int, const char *, long) { return true; }
+
+bool job_data(void *, const char *data, size_t len)
+{
+    StoreJob &j = s_job;
+    if (j.received + len > j.size) {
+        j.too_big = true;
+        return false;
+    }
+    if (j.head_n < sizeof(j.head)) {
+        const size_t k = std::min(len, sizeof(j.head) - j.head_n);
+        memcpy(j.head + j.head_n, data, k);
+        j.head_n += k;
+    }
+    if (fwrite(data, 1, len, j.f) != len) {
+        j.write_failed = true;
+        return false;
+    }
+    mbedtls_sha256_update(&j.sha, reinterpret_cast<const unsigned char *>(data), len);
+    taskENTER_CRITICAL(&s_job_mux);
+    j.received += len;
+    taskEXIT_CRITICAL(&s_job_mux);
+    return true;
+}
+
+void store_install_fail(const char *code, const char *error)
+{
+    remove(PART);
+    job_set(ST_FAILED, code, error);
+}
+
+void store_install_task(void *)
+{
+    StoreJob &j = s_job;
+    const char *robot = mpx_identity_robot_id();
+    const std::string path = std::string("/v1/skills/") + j.skill_id + "/versions/" + j.version +
+                             "/artifact?robot_uuid=" + (robot ? robot : "");
+    network::GatewaySink sink{ nullptr, job_head, job_data };
+    bool ok = false;
+    std::string refusal;
+    unsigned char digest[32];
+    /* A Wi-Fi stall cuts a download off (the read timeout): it starts again, up to 3 tries, before the app hears of
+     * it. A refusal from the Store, a full storage or a too-long file is final. */
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        if (attempt > 1) {
+            ESP_LOGW(TAG, "store install of %s: download cut off at %u of %u bytes, try %d of 3", j.skill_id,
+                     static_cast<unsigned>(j.received), static_cast<unsigned>(j.size), attempt);
+            vTaskDelay(pdMS_TO_TICKS(2000 * (attempt - 1)));
         }
-        return status_reply(req, "200 OK", nullptr);
+        remove(PART);
+        j.f = fopen(PART, "wb");
+        if (!j.f) {
+            store_install_fail("no_room", "the robot cannot write the policy file (storage full?)");
+            vTaskDelete(nullptr);
+            return;
+        }
+        taskENTER_CRITICAL(&s_job_mux);
+        j.received = 0;
+        taskEXIT_CRITICAL(&s_job_mux);
+        j.head_n = 0;
+        j.write_failed = j.too_big = false;
+        mbedtls_sha256_init(&j.sha);
+        mbedtls_sha256_starts(&j.sha, 0);
+        ok = false;
+        refusal = network::gateway_request("GET", path.c_str(), "", ok, nullptr, &sink);
+        if (fclose(j.f) != 0) j.write_failed = true;
+        j.f = nullptr;
+        mbedtls_sha256_finish(&j.sha, digest);
+        mbedtls_sha256_free(&j.sha);
+        const bool cut_off = !j.write_failed && !j.too_big && refusal.empty() && (!ok || j.received != j.size);
+        if (!cut_off) break;
     }
 
-    char why[96] = "";
-    if (mpx_policy_select(MPX_POLICY_CUSTOM_ID, why, sizeof(why)) != ESP_OK) {
-        ESP_LOGW(TAG, "uploaded policy refused: %s", why);
-        return status_reply(req, "422 Unprocessable Entity", why);
+    if (j.write_failed) {
+        store_install_fail("no_room", "storage full: the policy could not be written (delete files on the robot)");
+    } else if (j.too_big) {
+        store_install_fail("bad_file", "the download is larger than the Store's listing says");
+    } else if (!ok && !refusal.empty()) {
+        const char *r = refusal.c_str();
+        if (strstr(r, "nauthori") || strstr(r, "orbidden") || strstr(r, "assignment") || strstr(r, "not owned")) {
+            store_install_fail("not_owned", "the Store won't hand this skill to the robot yet (get it first)");
+        } else if (strstr(r, "ot found")) {
+            store_install_fail("gone", "this version of the skill is no longer in the Store");
+        } else {
+            store_install_fail("store", "the Store refused the download");
+        }
+    } else if (!ok || j.received != j.size) {
+        store_install_fail("network", "the download stopped (the robot's Wi-Fi or the Store); try again");
+    } else {
+        job_set(ST_VERIFYING);
+        char hex[65];
+        for (int i = 0; i < 32; ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+        if (strcmp(hex, j.sha256) != 0) {
+            store_install_fail("bad_file", "the download was damaged (its SHA-256 does not match the Store's); try again");
+        } else if (j.head_n < 4 || memcmp(j.head, "MPXP", 4) != 0) {
+            store_install_fail("bad_file", "not an RL policy file");
+        } else if (s_offline || mpx_policy_active() || bench_running()) {
+            store_install_fail("busy", "a run or a test started meanwhile; stop it and install again");
+        } else {
+            job_set(ST_INSTALLING);
+            const bool getup = mpx_policy_file_is_getup(j.head, j.head_n);
+            char why[96] = "";
+            const char *refused = install_part_file(getup, j.received, why, sizeof(why));
+            if (refused) {
+                job_set(ST_FAILED, strncmp(refused, "422", 3) == 0 ? "refused" : "install", why);
+            } else {
+                ESP_LOGI(TAG, "store install of %s %s done (%u bytes, %s)", j.skill_id, j.version,
+                         static_cast<unsigned>(j.received), getup ? "the get-up" : "custom");
+                job_set(ST_DONE);
+            }
+        }
     }
-    const esp_err_t ie = mpx_policy_init();
-    if (ie != ESP_OK) {
-        snprintf(why, sizeof(why), "policy initialization failed: %s", esp_err_to_name(ie));
-        return status_reply(req, "503 Service Unavailable", why);
+    vTaskDelete(nullptr);
+}
+
+bool id_ok(const char *s, size_t max, const char *extra)
+{
+    const size_t n = strlen(s);
+    if (n == 0 || n >= max) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        if (!(isalnum(static_cast<unsigned char>(c)) || strchr(extra, c))) return false;
     }
-    return status_reply(req, "200 OK", nullptr);
+    return strstr(s, "..") == nullptr;
+}
+
+esp_err_t store_install_get(httpd_req_t *req)
+{
+    StoreState state;
+    size_t received, size;
+    char id[96], code[16], error[128];
+    taskENTER_CRITICAL(&s_job_mux);
+    state = s_job.state;
+    received = s_job.received;
+    size = s_job.size;
+    memcpy(id, s_job.skill_id, sizeof(id));
+    memcpy(code, s_job.code, sizeof(code));
+    memcpy(error, s_job.error, sizeof(error));
+    taskEXIT_CRITICAL(&s_job_mux);
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+    cJSON_AddBoolToObject(o, "ok", true);
+    cJSON_AddStringToObject(o, "state", STORE_STATE[state]);
+    cJSON_AddNumberToObject(o, "received", static_cast<double>(received));
+    cJSON_AddNumberToObject(o, "size", static_cast<double>(size));
+    cJSON_AddStringToObject(o, "skill_id", id);
+    cJSON_AddStringToObject(o, "code", code);
+    cJSON_AddStringToObject(o, "error", error);
+    char out[480];
+    const bool printed = cJSON_PrintPreallocated(o, out, sizeof(out), false);
+    cJSON_Delete(o);
+    if (!printed) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "status too long");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, out);
+}
+
+esp_err_t store_install_post(httpd_req_t *req)
+{
+    char buf[400] = "";
+    if (req->content_len <= 0 || req->content_len >= sizeof(buf)) {
+        return status_reply(req, "400 Bad Request", "expected {skill_id, version, sha256, size}");
+    }
+    int got = 0;
+    while (got < static_cast<int>(req->content_len)) {
+        const int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    buf[got] = 0;
+    cJSON *in = cJSON_Parse(buf);
+    const cJSON *id = in ? cJSON_GetObjectItem(in, "skill_id") : nullptr;
+    const cJSON *ver = in ? cJSON_GetObjectItem(in, "version") : nullptr;
+    const cJSON *sha = in ? cJSON_GetObjectItem(in, "sha256") : nullptr;
+    const cJSON *size = in ? cJSON_GetObjectItem(in, "size") : nullptr;
+    const char *bad = nullptr;
+    if (!cJSON_IsString(id) || !id_ok(id->valuestring, sizeof(s_job.skill_id), "_~.-")) {
+        bad = "skill_id: user~slug";
+    } else if (!cJSON_IsString(ver) || !id_ok(ver->valuestring, sizeof(s_job.version), ".+-_")) {
+        bad = "version: 1.0.0";
+    } else if (!cJSON_IsString(sha) || strlen(sha->valuestring) != 64 ||
+               strspn(sha->valuestring, "0123456789abcdef") != 64) {
+        bad = "sha256: 64 lowercase hex characters";
+    } else if (!cJSON_IsNumber(size) || size->valuedouble < 64 || size->valuedouble > MPX_POLICY_CUSTOM_MAX) {
+        bad = "size: 64 B to 2 MB";
+    }
+    if (bad) {
+        cJSON_Delete(in);
+        return status_reply(req, "400 Bad Request", bad);
+    }
+    const size_t want = static_cast<size_t>(size->valuedouble);
+    const char *busy = (s_offline || mpx_policy_active() || bench_running()) ? "a run or a test is on"
+                     : store_install_busy() ? "an install from the Store is on" : nullptr;
+    if (busy) {
+        cJSON_Delete(in);
+        return status_reply(req, "409 Conflict", busy);
+    }
+    if (!fs::has_room(want)) {
+        cJSON_Delete(in);
+        char why[96];
+        snprintf(why, sizeof(why), "storage full: the policy needs %u KB, %u KB free (delete files on the robot)",
+                 static_cast<unsigned>((want + fs::RESERVE_BYTES + 1023) / 1024),
+                 static_cast<unsigned>(fs::free_bytes() / 1024));
+        return status_reply(req, "507 Insufficient Storage", why);
+    }
+    taskENTER_CRITICAL(&s_job_mux);
+    s_job.state = ST_DOWNLOADING;
+    s_job.received = 0;
+    s_job.size = want;
+    s_job.head_n = 0;
+    s_job.write_failed = s_job.too_big = false;
+    s_job.code[0] = s_job.error[0] = '\0';
+    snprintf(s_job.skill_id, sizeof(s_job.skill_id), "%s", id->valuestring);
+    snprintf(s_job.version, sizeof(s_job.version), "%s", ver->valuestring);
+    snprintf(s_job.sha256, sizeof(s_job.sha256), "%s", sha->valuestring);
+    taskEXIT_CRITICAL(&s_job_mux);
+    cJSON_Delete(in);
+    /* Internal-RAM stack: the task writes flash (a PSRAM stack is unreadable while the cache is off), and the
+     * install loads and self-tests the network as the upload handler does on the HTTP server's 8 KB stack. */
+    if (xTaskCreatePinnedToCore(store_install_task, "rl_store", 8192, nullptr, 4, nullptr, 1) != pdPASS) {
+        job_set(ST_FAILED, "install", "out of memory for the install task");
+        return status_reply(req, "503 Service Unavailable", "out of memory for the install task; try again");
+    }
+    ESP_LOGI(TAG, "store install of %s %s started (%u bytes); PSRAM free %u KB, largest block %u KB", s_job.skill_id,
+             s_job.version, static_cast<unsigned>(want),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+    httpd_resp_set_status(req, "202 Accepted");
+    return store_install_get(req);
 }
 
 }  // namespace
@@ -851,6 +1235,8 @@ int network::register_policy_routes(httpd_handle_t server,
         { "/v1/policy/bench", HTTP_GET, "GET", policy_bench_handler },
         { "/v1/policy/getup_log", HTTP_GET, "GET", policy_getup_log_handler },
         { "/v1/policy/upload", HTTP_POST, "POST", policy_upload_handler },
+        { "/v1/policy/store_install", HTTP_POST, "POST", store_install_post },
+        { "/v1/policy/store_install", HTTP_GET, "GET", store_install_get },
     };
     int ok = 0;
     for (const auto &t : table) {

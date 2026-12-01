@@ -42,6 +42,8 @@ idf_component_register(
         bootloader_support
         # esp_http_client: first-connect enrolment.
         esp_http_client
+        # esp_netif: enrolment waits for the station's IP address (no red retries without Wi-Fi).
+        esp_netif
         # The provisioning listener reads the console UART.
         esp_driver_uart
         driver

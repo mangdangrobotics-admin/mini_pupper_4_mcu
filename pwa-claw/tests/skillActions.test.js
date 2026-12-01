@@ -261,3 +261,27 @@ test("runActionMove runs skills, wasm files and Lua files on the right endpoint"
     /Another script is running/,
   );
 });
+
+test("a Store download's files are approved ahead on the robot, then the approval is cleared", async () => {
+  const events = [];
+  await installMotionSkill("vendor~moonwalk", {
+    deploySkill: async () => ({ skills: [{ commands: [{ script: 'fs.write("/moonwalk.mpxe", "x")' }] }] }),
+    grantWrites: async (paths) => { events.push(["grant", paths]); return true; },
+    enqueueLua: async () => events.push(["enqueue"]),
+    fetchImpl: async () => ({ ok: true, json: async () => ({ skills: [{ file: "/moonwalk.mpxe" }] }) }),
+    attempts: 1,
+  });
+  assert.deepEqual(events, [["grant", ["/moonwalk.mpxe"]], ["enqueue"], ["grant", []]]);
+});
+
+test("an older robot without the approval route still installs (it prompts)", async () => {
+  const events = [];
+  await installMotionSkill("vendor~moonwalk", {
+    deploySkill: async () => ({ skills: [{ commands: [{ script: 'fs.write("/moonwalk.mpxe", "x")' }] }] }),
+    grantWrites: async (paths) => { events.push(["grant", paths]); return false; },
+    enqueueLua: async () => events.push(["enqueue"]),
+    fetchImpl: async () => ({ ok: true, json: async () => ({ skills: [{ file: "/moonwalk.mpxe" }] }) }),
+    attempts: 1,
+  });
+  assert.deepEqual(events, [["grant", ["/moonwalk.mpxe"]], ["enqueue"]]);
+});

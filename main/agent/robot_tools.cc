@@ -557,6 +557,7 @@ Reply mpx_stop_skill(const cJSON *)
 /* ── music ───────────────────────────────────────────────────────────── */
 
 #if CONFIG_APP_VOICE_ENABLE
+#if CONFIG_APP_MUSIC_ENABLE
 Reply music_play(const cJSON *args)
 {
     if (voice_glue::held()) {
@@ -592,6 +593,7 @@ Reply music_stop(const cJSON *)
     cJSON_AddBoolToObject(o, "was_playing", was);
     return { print_and_free(o), false };
 }
+#endif  /* CONFIG_APP_MUSIC_ENABLE */
 
 /* The speaker volume (software, 0-100 %, saved in NVS; mpx_audio). The model had no tool for it, so
  * "louder" or "volume 100" by voice did nothing. percent sets it, change steps it, neither reads it.
@@ -781,6 +783,7 @@ const Tool kTools[] = {
       "{\"type\":\"object\",\"properties\":{}}",
       mpx_stop_skill },
 #if CONFIG_APP_VOICE_ENABLE
+#if CONFIG_APP_MUSIC_ENABLE
     { "music_play", kGroupMusic,
       "Play music on the robot's speaker until music_stop. Give a genre or mood "
       "(chill, pop, indie, 80s, 70s, jazz, lounge, soul, funk, hip hop, house, "
@@ -802,6 +805,7 @@ const Tool kTools[] = {
       nullptr,
       "{\"type\":\"object\",\"properties\":{}}",
       music_stop },
+#endif
     { "speaker_set_volume", kGroupMusic,
       "Set how loud the robot's speaker is (its voice and music), 0 to 100 percent; "
       "it is saved. Use percent for an exact level: 'volume 100', 'maximum' or 'full "

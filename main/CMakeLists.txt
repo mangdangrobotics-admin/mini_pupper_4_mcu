@@ -55,6 +55,7 @@ set(sources
     "util/trace_ring.cc"
     "util/sys_monitor.cc"
     "util/stall_probe.cc"
+    "util/health.cc"
     "lua/lua_vm.cc"
     "lua/lua_bindings.cc"
     "lua/lua_display.cc"
@@ -86,13 +87,18 @@ endif()
 # no reason to compile them. Kconfig values are available here (unlike in a
 # REQUIRES list, which is expanded before them), so gating SRCS is safe.
 if(CONFIG_APP_VOICE_ENABLE)
+    # Music (APP_MUSIC_ENABLE): the player and its decoders, or a stand-in that says music is off
+    if(CONFIG_APP_MUSIC_ENABLE)
+        list(APPEND sources "voice/cap_music.c")
+    else()
+        list(APPEND sources "voice/cap_music_off.c")
+    endif()
     list(APPEND sources
         "voice/mpx_voice_codec.cc"
         "voice/mpx_voice_ws.c"
         "voice/mpx_voice_ota.c"
         "voice/mpx_voice_stream.c"
         "voice/mpx_voice_wake.c"
-        "voice/cap_music.c"
         "voice/voice_brain.cc"
         "voice/voice_brain_text.c"
         "voice/voice_history.cc"
@@ -328,4 +334,4 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE LUA_32BITS=1)
 if(CONFIG_APP_AGENT_ENABLE)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=claw_event_router_init")
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-u __wrap_claw_event_router_init")
-endif()
+endif()

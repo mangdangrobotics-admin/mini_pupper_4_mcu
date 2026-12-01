@@ -72,7 +72,6 @@
     longjump: "🦘",
     farjump: "🚀",
     backflip: "🤸",
-    backflip_k7_405_l2: "🤸",
     backflip_k7_405_l2d3: "🤸",
   };
 
