@@ -874,7 +874,7 @@ bool init()
         if (nvs_get_i32(s_nvs, "tilt", &v) == ESP_OK)     s_cfg.tilt      = static_cast<int>(v);
         if (nvs_get_i32(s_nvs, "sgspeed", &v) == ESP_OK)  s_cfg.sg_speed  = static_cast<int>(v);
         // The walk speed used to default to 50 mm/s, half of minipupperesp's 100: full stick walked at half
-        // speed with half-length steps. The app has no speed slider, so any config save stored that 50.
+        // speed with half-length steps. The app had no speed slider then, so any config save stored that 50.
         // Once per robot: a stored 50 (the old default) becomes 100 like minipupperesp; any other value stays.
         if (nvs_get_i32(s_nvs, "sgspd2", &v) != ESP_OK) {
             if (s_cfg.sg_speed == 50) {
@@ -1161,6 +1161,13 @@ void look_input(float yaw_deg, float pitch_deg)
     }
 }
 
+void get_look(float *yaw_deg, float *pitch_deg, bool *active)
+{
+    if (yaw_deg)   *yaw_deg   = s_look_cmd_yaw;
+    if (pitch_deg) *pitch_deg = s_look_cmd_pitch;
+    if (active)    *active    = (s_gait_cmd == GaitCmd::LookPad);
+}
+
 void hiptest_start(int deg)
 {
     if (master_blocks("hiptest")) return;
@@ -1251,6 +1258,14 @@ void set_body_attitude(float roll_deg, float pitch_deg, float yaw_deg)
 {
     if (master_blocks("set_body_attitude")) return;
     apply_body_attitude(roll_deg, pitch_deg, yaw_deg);
+}
+
+void get_body_attitude(float *roll_deg, float *pitch_deg, float *yaw_deg, bool *holding)
+{
+    if (roll_deg)  *roll_deg  = s_body_roll_deg;
+    if (pitch_deg) *pitch_deg = s_body_pitch_deg;
+    if (yaw_deg)   *yaw_deg   = s_body_yaw_deg;
+    if (holding)   *holding   = (s_gait_cmd == GaitCmd::BodyAttitude);
 }
 
 void set_attitude_speed(float dps)

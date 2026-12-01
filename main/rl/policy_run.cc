@@ -205,6 +205,11 @@ constexpr float   CLIMB_HOLD_TOP_S = 3.0f;
 constexpr double  STEP_S = TICKS_PER_STEP * TICK_US * 1e-6;
 constexpr int     KEEP_UP_LATE_RUN = 25;       // keep up: late policy steps in a row that stop a run (0.5 s)
 constexpr int     KEEP_UP_IMU_BAD_TICKS = 50;  // keep up: ticks without a valid IMU sample that stop it (0.25 s)
+// Any run: ticks without a valid sample it rides out on the last good one (40 ms). Other work on core 0
+// (a flash erase blocks it for up to 20 ms, CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS) can delay the IMU
+// task past the 30 ms age limit for a tick or two; stopping on the first such tick ended healthy walks.
+// A sensor that is really gone still stops the run, within about 70 ms of its last sample.
+constexpr int     IMU_BAD_TICKS = 8;
 
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -440,12 +445,18 @@ struct Run {
     pol_heading_t hd;                 // the heading loop (MPXP_FLAG_HEADING)
     double    acc[3], gyr[3];         // latest valid sample, sensor frame (g, rad/s)
     bool      imu_ok;
+    int32_t   imu_age_ms;             //   age of the newest IMU sample at the last read; -1: never sampled
     int       late_run;
     bool      late_in_step;
     int64_t   t_prev;
     bool      have_host;              // robot::host::begin() succeeded for this run
     bool      dry;                    // no servo is touched (runner --dry)
     bool      dry_tilt_noted;         // dry: "would disarm" said once
+    // a one-shot skill (a version 2 file's ONESHOT mode: a jump, a trick): the motion once from the stand, its phase
+    // 0 -> 1 over the skill's length, held at 1 while it settles, then back to the stand; its tilt grace
+    bool      oneshot;
+    uint32_t  run_step;               // policy steps since the driving network began (the phase and CLOCK inputs)
+    int64_t   tilt_over_us;           //   how long the tilt has been over the stop (a one-shot's grace)
     // the log
     int64_t   t0_us, last_step_us;
     uint32_t  log_fwd_us;
@@ -467,7 +478,7 @@ enum : int { JOB_IDLE = 0, JOB_RUNNING = 1, JOB_DONE = 2 };
 struct Job {
     const pol_net_t *net;
     float    *work;
-    float     obs[POL_OBS * POL_HIST_MAX];   // dims[0] floats: the observation, or its history
+    float     obs[POL_IN_MAX];        // dims[0] floats: the observation, or its history
     float     raw[POL_ACT];
     uint32_t  step;                   // CLIMB: the phase step of the observation (pol_climb_action)
     uint32_t  us;                     // the evaluation, start to end (ticks included)
@@ -590,6 +601,22 @@ void begin_ramp(mpx_policy_state_t st, float seconds)
     set_state(st);
 }
 
+void graceful_stop(const char *why);
+
+/* "IMU sample invalid", with why: how stale the newest sample was (the IMU
+ * task did not get to run), never sampled, or an accelerometer reading of 0 g. */
+void stop_imu_invalid()
+{
+    char why[64];
+    if (R.imu_age_ms < 0)
+        std::snprintf(why, sizeof(why), "IMU sample invalid (no sample yet)");
+    else if (R.imu_age_ms * 1000LL > IMU_MAX_AGE_US)
+        std::snprintf(why, sizeof(why), "IMU sample invalid (newest is %ld ms old)", static_cast<long>(R.imu_age_ms));
+    else
+        std::snprintf(why, sizeof(why), "IMU sample invalid (accelerometer reads 0 g)");
+    graceful_stop(why);
+}
+
 void graceful_stop(const char *why)
 {
     const mpx_policy_state_t s = s_state;
@@ -625,6 +652,7 @@ void read_imu(int64_t now)
     const double a[3] = { d.ax, d.ay, d.az };
     const double n = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
     R.imu_ok = d.seq != 0 && now - d.t_us <= IMU_MAX_AGE_US && n > ACC_DROPOUT_G;
+    R.imu_age_ms = d.seq != 0 ? static_cast<int32_t>((now - d.t_us) / 1000) : -1;
     if (R.imu_ok) {
         std::memcpy(R.acc, a, sizeof(R.acc));
         R.gyr[0] = d.gx * DEG;
@@ -709,9 +737,24 @@ void start_run()
     // keep up (Balance + get up): a recovery walk that gets up by itself, only
     R.keep_up = s_keep_up && R.auto_up && s_net.dec != nullptr;
     s_keep_up = false;
+    // A one-shot skill: from the stand, its motion once (its length, then it settles), back to the stand. No get-up,
+    // no stairs or keep up: a fall ends it like any stop; its own hold before it, its own length.
+    R.oneshot = s_net.skill && s_net.skill->mode == POL_MODE_ONESHOT && !getup_only && !R.climb_only;
+    if (R.oneshot) {
+        R.auto_up = R.keep_up = R.stairs = false;
+        seconds = s_net.skill->length_s + s_net.skill->settle_s;
+        hold = s_net.skill->hold_in_s;
+        ESP_LOGW(TAG, "one-shot \"%s\": hold %.1f s, %.2f s motion, %.1f s settle", s_net.skill->title,
+                 static_cast<double>(hold), static_cast<double>(s_net.skill->length_s),
+                 static_cast<double>(s_net.skill->settle_s));
+    } else if (s_net.skill && s_net.skill->mode == POL_MODE_CONTINUOUS && s_net.skill->max_s > 0.0f &&
+               !getup_only && !R.climb_only && (seconds <= 0.0f || seconds > s_net.skill->max_s)) {
+        seconds = s_net.skill->max_s;   // the skill's own longest run
+    }
     portENTER_CRITICAL(&s_mux);
     s_st.keep_up = R.keep_up;
     s_st.stairs = R.stairs;
+    s_st.skill_phase = 0.0f;
     portEXIT_CRITICAL(&s_mux);
     if (R.keep_up) ESP_LOGW(TAG, "keep up: gets up after every fall; ends on Stop or %d failed get-up tries",
                             MPX_POLICY_KEEP_UP_TRIES);
@@ -818,6 +861,8 @@ void enter_run(bool from_pose = false)
     R.late_run = 0;
     R.late_in_step = false;
     R.sub = 0;
+    R.run_step = 0;
+    R.tilt_over_us = 0;
     set_state(MPX_POLICY_RUN);
     ESP_LOGW(TAG, "policy on%s", R.dry ? " (dry: servos untouched)" : "");
 }
@@ -841,6 +886,7 @@ void enter_getup()
     R.late_run = 0;
     R.late_in_step = false;
     R.sub = 0;
+    R.run_step = 0;
     R.gu_steps = 0;
     R.gu_ok = 0;
     R.gu_pstep = 0;
@@ -870,6 +916,7 @@ void enter_climb()
     R.late_run = 0;
     R.late_in_step = false;
     R.sub = 0;
+    R.run_step = 0;
     R.cl_step = 0;
     portENTER_CRITICAL(&s_mux);
     s_st.climb_phase = 0.0f;
@@ -1005,53 +1052,69 @@ void policy_step()
         if (std::fabs(cmd[2]) > 0.02) pol_heading_reset(&R.hd);
         else cmd[2] = pol_heading_wz(&R.hd, h->ctrl_dt, net->dec->heading_wz_max);
     }
+    // The phase clock (the PHASE input; a version 1 file had it in its command inputs, pol_program_v1).
+    double phase[3] = { 0.0, 0.0, 0.0 };
+    auto set_phase = [&phase](double ph) {
+        phase[0] = ph;
+        phase[1] = std::sin(2.0 * M_PI * ph);
+        phase[2] = std::cos(2.0 * M_PI * ph);
+    };
     if ((h->flags & MPXP_FLAG_GETUP) && net->dec) {
         // the recovery get-up's clock: phi = t / getup_phase_s from this attempt's start, held at 1 (estimators.getup_phase)
         double ph = R.gu_pstep * STEP_S / static_cast<double>(net->dec->phase_s);
         if (ph > 1.0) ph = 1.0;
-        cmd[0] = ph;
-        cmd[1] = std::sin(2.0 * M_PI * ph);
-        cmd[2] = std::cos(2.0 * M_PI * ph);
-    } else if (h->flags & MPXP_FLAG_GETUP) {
-        cmd[0] = cmd[1] = cmd[2] = 0.0;                                // trained with no command ...
-        if ((h->flags & MPXP_FLAG_GETUP_PHASE) && h->cmd_max[0] > 0.0f) {
-            // ... or with the motion's phase in its place (getup_track.py obs_phase)
-            double ph = R.gu_phase0 + R.gu_pstep * h->ctrl_dt / h->cmd_max[0];
-            if (ph > 1.0) ph = 1.0;
-            cmd[0] = ph;
-            cmd[1] = std::sin(2.0 * M_PI * ph);
-            cmd[2] = std::cos(2.0 * M_PI * ph);
-        }
+        set_phase(ph);
+    } else if ((h->flags & MPXP_FLAG_GETUP) && (h->flags & MPXP_FLAG_GETUP_PHASE) && h->cmd_max[0] > 0.0f) {
+        // a tracked get-up's motion (getup_track.py obs_phase); without the phase flag a get-up has zeros there
+        double ph = R.gu_phase0 + R.gu_pstep * h->ctrl_dt / h->cmd_max[0];
+        if (ph > 1.0) ph = 1.0;
+        set_phase(ph);
     }
     if (h->flags & MPXP_FLAG_CLIMB) {
         // climb_track.py obs_phase: phi = steps since the trigger / (rows - 1), capped at 1
         double ph = static_cast<double>(R.cl_step) * h->ctrl_dt / h->cmd_max[0];
         if (ph > 1.0) ph = 1.0;
-        cmd[0] = ph;
-        cmd[1] = std::sin(2.0 * M_PI * ph);
-        cmd[2] = std::cos(2.0 * M_PI * ph);
+        set_phase(ph);
         portENTER_CRITICAL(&s_mux);
         s_st.climb_phase = static_cast<float>(ph);
         portEXIT_CRITICAL(&s_mux);
+    } else if (R.oneshot && s_state == MPX_POLICY_RUN && net->skill) {
+        // a one-shot skill: phi 0 -> 1 over its length from the first step, then held at 1 while it settles
+        double ph = static_cast<double>(R.run_step) * h->ctrl_dt / static_cast<double>(net->skill->length_s);
+        if (ph > 1.0) ph = 1.0;
+        set_phase(ph);
+        portENTER_CRITICAL(&s_mux);
+        s_st.skill_phase = static_cast<float>(ph);
+        portEXIT_CRITICAL(&s_mux);
     }
 
-    double gb[3], grav[3], rel[POL_N], vel[POL_N];
-    pol_gyro_body(h, R.gyr, R.bias, gb);
-    pol_gravity_body(h, R.acc, grav);
+    double rel[POL_N], vel[POL_N];
+    pol_obs_src_t src;
+    pol_gyro_body(h, R.gyr, R.bias, src.gyro);
+    pol_gravity_body(h, R.acc, src.gravity);
+    std::memcpy(src.cmd, cmd, sizeof(cmd));
+    std::memcpy(src.phase, phase, sizeof(phase));
+    src.t_s = static_cast<double>(R.run_step) * h->ctrl_dt;
+    src.heading_err = R.hd.err;   // set by pol_heading_wz() this step; 0 after a reset (a turn) or without the loop
     pos_rel(rel);
     if (net->dec)   // a recovery policy observes its positions about its own stand (the stance offset)
         for (int i = 0; i < POL_N; ++i) rel[i] -= pol_obs_offset(net, i);
     pol_vel_get(&R.vf, vel);
+    src.pos = rel;
+    src.vel = vel;
+    src.prev_action = R.dec.prev_action;
     if (s_job.state.load() == JOB_RUNNING) {
         // The last step's network is not done: no new observation this step,
         // the joints keep the last targets.
         R.late_in_step = true;
         R.log_late = true;
     } else {
-        float obs1[POL_OBS];
-        pol_observe(gb, grav, cmd, rel, vel, R.dec.prev_action, obs1);
-        if (pol_history(h) > 1) pol_hist_stack(&R.hist, obs1, s_job.obs);   // contract.py HistoryStacker
-        else std::memcpy(s_job.obs, obs1, sizeof(obs1));
+        // The observation from the file's input blocks (a version 1 file: the same 45 floats as ever), then its
+        // history stacked per block (contract.py HistoryStacker).
+        float obs1[POL_OBS_MAX];
+        pol_observe_prog(&net->prog, &src, obs1);
+        if (pol_history(h) > 1) pol_hist_stack_prog(&R.hist, &net->prog, obs1, s_job.obs);
+        else std::memcpy(s_job.obs, obs1, sizeof(float) * static_cast<size_t>(net->prog.frame));
         s_job.net = net;
         s_job.work = R.work;
         s_job.step = R.cl_step;
@@ -1059,6 +1122,7 @@ void policy_step()
         s_job.state.store(JOB_RUNNING);
         xTaskNotifyGive(s_infer);
     }
+    ++R.run_step;
 
     R.late_run = R.late_in_step ? R.late_run + 1 : 0;
     portENTER_CRITICAL(&s_mux);
@@ -1372,8 +1436,9 @@ void rec_imu_tick(uint32_t missed, mpx_policy_state_t st)
         }
         return;
     }
-    if (walking && s_net.dec && pol_fall_update(&R.fall, R.rules, R.tilt_cf, R.gyro_norm, R.ticks * (TICK_US * 1e-6)) &&
-        !R.fall_pending) {
+    // (a one-shot has the tilt stop and its grace instead: tick_armed)
+    if (walking && s_net.dec && !R.oneshot &&
+        pol_fall_update(&R.fall, R.rules, R.tilt_cf, R.gyro_norm, R.ticks * (TICK_US * 1e-6)) && !R.fall_pending) {
         R.fall_pending = true;
         ESP_LOGW(TAG, "fall (%s, tilt %.0f deg)",
                  R.fall.trigger == 1 ? "tilt held" : "tilt and a fast turn", R.tilt_cf);
@@ -1427,8 +1492,9 @@ void tick_dry(int64_t now)
     }
     const mpx_policy_state_t st = s_state;
     if (st != MPX_POLICY_RUN && st != MPX_POLICY_GETUP && st != MPX_POLICY_CLIMB) return;
-    if (!R.imu_ok) {
-        graceful_stop("IMU sample invalid");
+    R.imu_bad = R.imu_ok ? 0 : R.imu_bad + 1;   // as a real run: ride out a short gap
+    if (!R.imu_ok && R.imu_bad > IMU_BAD_TICKS) {
+        stop_imu_invalid();
         return;
     }
     double rel[POL_N];
@@ -1556,13 +1622,18 @@ void tick_armed(int64_t now)
     const double tilt_limit = climbing ? static_cast<double>(s_cl_net.h->tilt_limit_deg) : h->tilt_limit_deg;
     // A recovery walk: its fall detector instead (rec_imu_tick; the get-up takes over at the step boundary), and
     // limp at once on a fall while the robot ramps down after a stop.
-    const bool rec_walk = s_net.dec != nullptr && !climbing;
+    const bool rec_walk = s_net.dec != nullptr && !climbing && !R.oneshot;
     const bool stopping_now = s_state == MPX_POLICY_RAMP_OUT || s_state == MPX_POLICY_HOLD_OUT;
     if (rec_walk && stopping_now && R.fall_pending) {
         immediate_stop("fell while stopping");
         return;
     }
-    if (std::isfinite(tilt) && tilt > tilt_limit && !up_now && !rec_walk) {
+    // A one-shot's tilt grace: over the stop for at most its tilt_grace_s (a jump's flight, a flip) while it runs
+    const bool over = std::isfinite(tilt) && tilt > tilt_limit && !up_now && !rec_walk;
+    R.tilt_over_us = over ? R.tilt_over_us + dt : 0;
+    const bool graced = over && R.oneshot && s_state == MPX_POLICY_RUN &&
+                        R.tilt_over_us <= static_cast<int64_t>(static_cast<double>(s_net.skill->tilt_grace_s) * 1e6);
+    if (over && !graced) {
         const mpx_policy_state_t s0 = s_state;
         const bool walking = s0 == MPX_POLICY_RUN || s0 == MPX_POLICY_RAMP_IN || s0 == MPX_POLICY_HOLD_IN;
         if (R.auto_up && walking && R.getups < max_getups()) {
@@ -1582,8 +1653,8 @@ void tick_armed(int64_t now)
     const bool stopping = st == MPX_POLICY_RAMP_OUT || st == MPX_POLICY_HOLD_OUT;
     // keep up: ride out a short IMU dropout on the last good sample
     R.imu_bad = R.imu_ok ? 0 : R.imu_bad + 1;
-    if (!R.imu_ok && !stopping && !(R.keep_up && R.imu_bad <= KEEP_UP_IMU_BAD_TICKS)) {
-        graceful_stop("IMU sample invalid");
+    if (!R.imu_ok && !stopping && R.imu_bad > (R.keep_up ? KEEP_UP_IMU_BAD_TICKS : IMU_BAD_TICKS)) {
+        stop_imu_invalid();
         return;
     }
     if (temp_on && tmax >= static_cast<float>(TEMP_STOP_C) && !stopping) {
@@ -1866,6 +1937,81 @@ const uint8_t *aligned_builtin(const uint8_t *start, size_t len, bool *owned)
     return static_cast<const uint8_t *>(p);
 }
 
+/* The skill a file describes (its SKL1 block, or a version 1 file's flags) into the status: what the app shows. */
+void skill_status_set(const mpxp_header_t *h, const mpxp_skill_t *skl, const pol_prog_t *prog, uint32_t mode,
+                      uint32_t command, uint32_t controls)
+{
+    char ins[sizeof(s_st.skill_inputs)];
+    size_t n = 0;
+    ins[0] = '\0';
+    for (int k = 0; k < prog->n && n < sizeof(ins); ++k) {
+        const int w = (prog->id[k] == POL_IN_CLOCK || prog->id[k] == POL_IN_ZERO)
+                          ? std::snprintf(ins + n, sizeof(ins) - n, "%s%s:%g", k ? "," : "", pol_input_name(prog->id[k]),
+                                          static_cast<double>(prog->param[k]))
+                          : std::snprintf(ins + n, sizeof(ins) - n, "%s%s", k ? "," : "", pol_input_name(prog->id[k]));
+        if (w < 0) break;
+        n += static_cast<size_t>(w);
+    }
+    float length = skl ? skl->length_s : 0.0f;
+    if (!skl && (h->flags & (MPXP_FLAG_CLIMB | MPXP_FLAG_GETUP_PHASE))) length = h->cmd_max[0];
+    portENTER_CRITICAL(&s_mux);
+    s_st.skill_known = true;
+    s_st.skill_version = static_cast<uint8_t>(h->version);
+    s_st.skill_mode = static_cast<uint8_t>(mode);
+    s_st.skill_command = static_cast<uint8_t>(command);
+    s_st.skill_controls = static_cast<uint8_t>(controls);
+    s_st.skill_on_stand = skl ? (skl->ui_flags & POL_UI_FLAG_STAND) != 0 : false;
+    std::snprintf(s_st.skill_title, sizeof(s_st.skill_title), "%s", skl ? skl->title : "");
+    std::snprintf(s_st.skill_summary, sizeof(s_st.skill_summary), "%s", skl ? skl->summary : "");
+    s_st.skill_length_s = length;
+    s_st.skill_settle_s = skl ? skl->settle_s : 0.0f;
+    s_st.skill_max_s = skl ? skl->max_s : 0.0f;
+    std::memcpy(s_st.skill_inputs, ins, sizeof(ins));
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void skill_status_from(const pol_net_t *net)
+{
+    uint32_t mode, command, controls;
+    pol_skill_kind(net, &mode, &command, &controls);
+    skill_status_set(net->h, net->skill, &net->prog, mode, command, controls);
+}
+
+/* A built-in file's skill without loading it (no checksum over the whole file, no copy): the header, and a
+ * version 2 file's last 340 bytes. For the status before anything is loaded. */
+bool skill_status_peek(const uint8_t *f, size_t len)
+{
+    if (len < MPXP_HEADER_SIZE + sizeof(mpxp_skill_t)) return false;
+    mpxp_header_t h;
+    std::memcpy(&h, f, sizeof(h));
+    if (h.magic != MPXP_MAGIC) return false;
+    pol_net_t net;
+    std::memset(&net, 0, sizeof(net));
+    net.h = &h;
+    mpxp_skill_t skl;
+    if (h.version == MPXP_VERSION_SKILL) {
+        std::memcpy(&skl, f + len - sizeof(skl), sizeof(skl));
+        if (skl.magic != MPXP_SKL_MAGIC || skl.n_inputs < 1 || skl.n_inputs > POL_PROG_MAX) return false;
+        skl.title[sizeof(skl.title) - 1] = '\0';
+        skl.summary[sizeof(skl.summary) - 1] = '\0';
+        net.skill = &skl;
+        for (uint32_t i = 0; i < skl.n_inputs; ++i) {   // names only: pol_parse checks them at the load
+            net.prog.id[i] = static_cast<uint8_t>(skl.inputs[i].id < POL_IN_COUNT ? skl.inputs[i].id : 0);
+            net.prog.param[i] = skl.inputs[i].param;
+        }
+        net.prog.n = static_cast<int>(skl.n_inputs);
+    } else if (h.version == MPXP_VERSION) {
+        pol_program_v1(&h, (h.flags & MPXP_FLAG_DECODER) != 0, &net.prog);
+    } else {
+        return false;
+    }
+    uint32_t mode, command, controls;
+    pol_skill_kind(&net, &mode, &command, &controls);
+    // a version 1 recovery walk's heading loop is in its decoder block: the command it shows is the stick either way
+    skill_status_set(&h, net.skill, &net.prog, mode, command, controls);
+    return true;
+}
+
 esp_err_t install(const uint8_t *file, size_t len, bool builtin, bool file_owned,
                   int bits, char *why, int why_len)
 {
@@ -1889,7 +2035,8 @@ esp_err_t install(const uint8_t *file, size_t len, bool builtin, bool file_owned
         if (!(hh->scale[i] > 0.0f) || !(hh->band_deg[i] > 0.0f) || (hh->signs[i] != 1.0f && hh->signs[i] != -1.0f))
             bad = "bad action scale, band or sign";
     }
-    if (!bad && net.dec && (hh->flags & MPXP_FLAG_GETUP)) bad = "a get-up policy, not a walk (build it in as getup.mpxp)";
+    if (!bad && (hh->flags & MPXP_FLAG_GETUP))
+        bad = "a get-up, not a walk: upload it (mpx rl upload) and it becomes the robot's get-up";
     if (!bad && net.dec) {
         // recovery checks.decoder_selftest, on the file's calibration (the one it runs on)
         double off[POL_N];
@@ -1957,6 +2104,7 @@ esp_err_t install(const uint8_t *file, size_t len, bool builtin, bool file_owned
     s_st.weights_worst_deg = worst_deg;
     s_st.weights_mean_deg = mean_deg;
     portEXIT_CRITICAL(&s_mux);
+    skill_status_from(&s_net);
     if (old_file_owned && old_file) heap_caps_free((void *)old_file);
     if (old_work) heap_caps_free(old_work);
     free_blocks(old_blk);
@@ -1973,36 +2121,10 @@ esp_err_t install(const uint8_t *file, size_t len, bool builtin, bool file_owned
 #define CONFIG_APP_POLICY_INTERNAL_RESERVE_KB 96
 #endif
 
-/* The built-in get-up policy, once at init (the MPXP stays mapped in
- * firmware; only quantized layers/scratch allocate). It must be a get-up
- * policy, run on the walk's timing and servo directions, and pass its own
- * self-test. */
-void install_getup()
+/* A get-up file into the get-up slot: it must be a get-up policy, run on the walk's timing and servo directions, and
+ * pass its own self-test. NULL, or why not (then nothing is kept and an owned file is freed). */
+const char *install_getup_file(const uint8_t *f, size_t len, bool owned, bool custom)
 {
-#if defined(MPX_POLICY_HAVE_GETUP) || defined(MPX_POLICY_HAVE_GETUP_SKU1)
-    // The get-ups built in (getup.mpxp, getup_sku1.mpxp): the one trained for this robot (APP_POLICY_ROBOT, the
-    // header's robot), else the first.
-    struct { const uint8_t *start, *end; } cand[] = {
-#ifdef MPX_POLICY_HAVE_GETUP
-        { getup_mpxp_start, getup_mpxp_end },
-#endif
-#ifdef MPX_POLICY_HAVE_GETUP_SKU1
-        { getup_sku1_mpxp_start, getup_sku1_mpxp_end },
-#endif
-    };
-    size_t pick = 0;
-    for (size_t i = 0; i < sizeof(cand) / sizeof(cand[0]); ++i) {
-        mpxp_header_t hd;
-        if (static_cast<size_t>(cand[i].end - cand[i].start) < sizeof(hd)) continue;
-        std::memcpy(&hd, cand[i].start, sizeof(hd));
-        if (std::strncmp(hd.robot, CONFIG_APP_POLICY_ROBOT, sizeof(hd.robot)) == 0) {
-            pick = i;
-            break;
-        }
-    }
-    const size_t len = static_cast<size_t>(cand[pick].end - cand[pick].start);
-    bool owned = false;
-    const uint8_t *f = aligned_builtin(cand[pick].start, len, &owned);
     pol_net_t net;
     const char *err = f ? pol_parse(f, len, &net) : "out of memory for an aligned copy";
     const mpxp_header_t *h = err ? nullptr : net.h;
@@ -2053,35 +2175,143 @@ void install_getup()
         const float e = pol_selftest(&net, work);
         if (!(e < 1e-4f)) err = "self-test failed";
     }
-    if (err) {
-        ESP_LOGE(TAG, "built-in get-up policy refused: %s", err);
-        portENTER_CRITICAL(&s_mux);
-        std::snprintf(s_st.getup_error, sizeof(s_st.getup_error), "%s", err);
-        portEXIT_CRITICAL(&s_mux);
+    if (err) {   // (no 16-/8-bit copies are kept on a failure: they are taken only after every check)
         if (work) heap_caps_free(work);
         if (owned && f) heap_caps_free(const_cast<uint8_t *>(f));
-        return;
+        return err;
     }
     if (gbits != 32)
         ESP_LOGI(TAG, "get-up weights: %d-bit copies in PSRAM, self-test %.3f deg worst", gbits,
                  static_cast<double>(gworst));
     s_gu_net = net;
     s_gu_work = work;
-    s_gu_file_owned = owned;   // s_gu_net.h is the file: freed at deinit when it is our aligned copy
+    s_gu_file_owned = owned;   // s_gu_net.h is the file: freed at deinit when it is our copy
     s_gu_ok = true;
     // The recovery get-up is what its walker is for: "never stays down" starts on (the page can turn it off). It
     // only acts on a walk for the same robot and servo directions (start_run).
     if (net.dec) s_auto_getup = true;
     portENTER_CRITICAL(&s_mux);
     s_st.getup_ready = true;
-    s_st.getup_error[0] = '\0';
+    s_st.getup_custom = custom;
     s_st.auto_getup = s_auto_getup;
     std::snprintf(s_st.getup_name, sizeof(s_st.getup_name), "%s", h->name);
     portEXIT_CRITICAL(&s_mux);
-    ESP_LOGI(TAG, "get-up policy %s (for %s), band %.0f deg", h->name, h->robot, static_cast<double>(h->band_deg[0]));
+    ESP_LOGI(TAG, "get-up policy %s (%s, for %s), band %.0f deg", h->name, custom ? "uploaded" : "built in", h->robot,
+             static_cast<double>(h->band_deg[0]));
     ESP_LOGI(TAG, "always gets back up: %s", s_auto_right.load() ? "on" : "off (menuconfig APP_POLICY_AUTO_RIGHT, "
              "or the RL page's switch)");
+    return nullptr;
+}
+
+/* The uploaded get-up (MPX_POLICY_CUSTOM_GETUP_FILE) read into its own aligned block: NULL and *len 0 when there is
+ * none, else the block (the caller owns it) or NULL with *why. */
+const uint8_t *read_custom_getup(size_t *len, const char **why)
+{
+    *len = 0;
+    *why = nullptr;
+    FILE *fp = std::fopen(MPX_POLICY_CUSTOM_GETUP_FILE, "rb");
+    if (!fp) return nullptr;
+    long n = -1;
+    if (std::fseek(fp, 0, SEEK_END) == 0) n = std::ftell(fp);
+    std::rewind(fp);
+    if (n < static_cast<long>(MPXP_HEADER_SIZE) || n > static_cast<long>(MPX_POLICY_CUSTOM_MAX)) {
+        std::fclose(fp);
+        *why = "bad size";
+        return nullptr;
+    }
+    void *b = heap_caps_aligned_alloc(16, static_cast<size_t>(n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) {
+        std::fclose(fp);
+        *why = "out of memory";
+        return nullptr;
+    }
+    const size_t got = std::fread(b, 1, static_cast<size_t>(n), fp);
+    std::fclose(fp);
+    if (got != static_cast<size_t>(n)) {
+        heap_caps_free(b);
+        *why = "could not read it";
+        return nullptr;
+    }
+    *len = static_cast<size_t>(n);
+    return static_cast<const uint8_t *>(b);
+}
+
+/* The get-up, at init (and after an upload, mpx_policy_reload_getup): the uploaded one when there is one and it
+ * passes, else the one built in for this robot (the MPXP stays mapped in firmware; only quantized layers and
+ * scratch allocate). */
+void install_getup()
+{
+    portENTER_CRITICAL(&s_mux);
+    s_st.getup_error[0] = '\0';
+    s_st.getup_custom = false;
+    portEXIT_CRITICAL(&s_mux);
+    char custom_err[64] = "";
+    {
+        size_t len = 0;
+        const char *rerr = nullptr;
+        const uint8_t *f = read_custom_getup(&len, &rerr);
+        const char *err = f ? install_getup_file(f, len, true, true) : rerr;
+        if (!err && f) return;
+        if (err) {
+            std::snprintf(custom_err, sizeof(custom_err), "uploaded get-up refused: %.36s", err);
+            ESP_LOGE(TAG, "%s", custom_err);
+        }
+    }
+#if defined(MPX_POLICY_HAVE_GETUP) || defined(MPX_POLICY_HAVE_GETUP_SKU1)
+    // The get-ups built in (getup.mpxp, getup_sku1.mpxp): the one trained for this robot (APP_POLICY_ROBOT, the
+    // header's robot), else the first.
+    struct { const uint8_t *start, *end; } cand[] = {
+#ifdef MPX_POLICY_HAVE_GETUP
+        { getup_mpxp_start, getup_mpxp_end },
 #endif
+#ifdef MPX_POLICY_HAVE_GETUP_SKU1
+        { getup_sku1_mpxp_start, getup_sku1_mpxp_end },
+#endif
+    };
+    size_t pick = 0;
+    for (size_t i = 0; i < sizeof(cand) / sizeof(cand[0]); ++i) {
+        mpxp_header_t hd;
+        if (static_cast<size_t>(cand[i].end - cand[i].start) < sizeof(hd)) continue;
+        std::memcpy(&hd, cand[i].start, sizeof(hd));
+        if (std::strncmp(hd.robot, CONFIG_APP_POLICY_ROBOT, sizeof(hd.robot)) == 0) {
+            pick = i;
+            break;
+        }
+    }
+    const size_t len = static_cast<size_t>(cand[pick].end - cand[pick].start);
+    bool owned = false;
+    const uint8_t *f = aligned_builtin(cand[pick].start, len, &owned);
+    const char *err = install_getup_file(f, len, owned, false);
+    if (err) ESP_LOGE(TAG, "built-in get-up policy refused: %s", err);
+    if (err || custom_err[0]) {
+        portENTER_CRITICAL(&s_mux);
+        std::snprintf(s_st.getup_error, sizeof(s_st.getup_error), "%s", custom_err[0] ? custom_err : err);
+        portEXIT_CRITICAL(&s_mux);
+    }
+#else
+    if (custom_err[0]) {
+        portENTER_CRITICAL(&s_mux);
+        std::snprintf(s_st.getup_error, sizeof(s_st.getup_error), "%s", custom_err);
+        portEXIT_CRITICAL(&s_mux);
+    }
+#endif
+}
+
+/* The get-up slot emptied (idle, under the lock): its copies, scratch and an owned file freed. */
+void free_getup()
+{
+    free_blocks(s_gu_int_blk);
+    if (s_gu_work) heap_caps_free(s_gu_work);
+    if (s_gu_file_owned && s_gu_net.h) heap_caps_free((void *)s_gu_net.h);
+    s_gu_work = nullptr;
+    s_gu_file_owned = false;
+    std::memset(&s_gu_net, 0, sizeof(s_gu_net));
+    s_gu_ok = false;
+    portENTER_CRITICAL(&s_mux);
+    s_st.getup_ready = false;
+    s_st.getup_custom = false;
+    s_st.getup_name[0] = '\0';
+    portEXIT_CRITICAL(&s_mux);
 }
 
 /* The built-in climb policy, once at init (mapped like the get-up's): a CLIMB policy with its reference, on the
@@ -2259,10 +2489,22 @@ int s_builtin_sel = -1;  // prospective default until a load or explicit selecti
 // index N_BUILTINS in s_builtin_sel, listed after the built-ins while the file is there.
 constexpr int CUSTOM_SEL = N_BUILTINS;
 
+/* Whether /fs holds an uploaded walk. Every status reply asks (the app's and
+ * `mpx rl run`'s keepalives, ~3 a second, several times per reply), and each
+ * stat() read LittleFS with interrupts off on core 0: ~25 ms in which the RL
+ * tick (esp_timer) and the IMU task could not run, a late step every ~360 ms.
+ * Found with CONFIG_APP_STALL_PROBE. Looked up once, then only after
+ * mpx_policy_custom_changed() (an upload) or a failed load. */
+std::atomic<int> s_custom_present{-1};   // -1: not looked up yet
 bool custom_present()
 {
-    struct stat st;
-    return stat(MPX_POLICY_CUSTOM_FILE, &st) == 0 && st.st_size > 0;
+    int v = s_custom_present.load();
+    if (v < 0) {
+        struct stat st;
+        v = (stat(MPX_POLICY_CUSTOM_FILE, &st) == 0 && st.st_size > 0) ? 1 : 0;
+        s_custom_present.store(v);
+    }
+    return v == 1;
 }
 
 /* The uploaded file read into its own 16-byte aligned block (PSRAM when it fits; pol_parse reads the floats in
@@ -2272,6 +2514,7 @@ esp_err_t policy_load_custom(int bits, char *why, int why_len)
 {
     FILE *f = std::fopen(MPX_POLICY_CUSTOM_FILE, "rb");
     if (!f) {
+        s_custom_present.store(-1);   // gone (deleted from Files?): look it up again
         std::snprintf(why, why_len, "no uploaded policy");
         return ESP_ERR_NOT_FOUND;
     }
@@ -2680,6 +2923,10 @@ void log_summary()
                   "max current %.0f mA", tilt.mean, tilt.max, trk.p99, temp.max, cur.max);
 }
 
+/* Whether LOG_FILE exists: the status reply asks every time (see
+ * custom_present() for why not the file system). -1: not looked up yet. */
+std::atomic<int> s_log_file_present{-1};
+
 void save_log_file()
 {
     FILE *f = std::fopen(LOG_FILE, "w");
@@ -2697,6 +2944,7 @@ void save_log_file()
         std::fputc('\n', f);
     }
     std::fclose(f);
+    s_log_file_present.store(1);
     ESP_LOGI(TAG, "run log saved: %s (%u steps)", LOG_FILE, static_cast<unsigned>(i));
 }
 
@@ -2917,10 +3165,19 @@ void policy_init_rollback()
 
 extern "C" const char *mpx_policy_log_file(void)
 {
-    FILE *f = std::fopen(LOG_FILE, "r");
-    if (!f) return nullptr;
-    std::fclose(f);
-    return LOG_FILE;
+    int v = s_log_file_present.load();
+    if (v < 0) {
+        FILE *f = std::fopen(LOG_FILE, "r");
+        v = f ? 1 : 0;
+        if (f) std::fclose(f);
+        s_log_file_present.store(v);
+    }
+    return v == 1 ? LOG_FILE : nullptr;
+}
+
+extern "C" void mpx_policy_custom_changed(void)
+{
+    s_custom_present.store(-1);
 }
 
 extern "C" const char *mpx_policy_getup_log_file(void)
@@ -3170,7 +3427,7 @@ extern "C" esp_err_t mpx_policy_getup(bool force, char *why, int why_len)
 {
     policy_lock();
     if (!s_gu_ok) {
-        std::snprintf(why, why_len, "no get-up policy (policies/getup.mpxp) is built in");
+        std::snprintf(why, why_len, "no get-up policy (none built in, none uploaded)");
         policy_unlock();
         return ESP_ERR_NOT_FOUND;
     }
@@ -3206,6 +3463,77 @@ extern "C" esp_err_t mpx_policy_getup(bool force, char *why, int why_len)
     }
     policy_unlock();
     return e;
+}
+
+extern "C" bool mpx_policy_file_is_getup(const void *head, size_t len)
+{
+    if (len < MPXP_HEADER_SIZE) return false;
+    mpxp_header_t h;
+    std::memcpy(&h, head, sizeof(h));
+    return h.magic == MPXP_MAGIC && (h.flags & MPXP_FLAG_GETUP) != 0;
+}
+
+namespace {
+/* Idle and nothing queued (under the lock): the get-up slot may change. */
+bool getup_slot_idle()
+{
+    portENTER_CRITICAL(&s_mux);
+    const bool busy = s_state != MPX_POLICY_IDLE || s_req_start || s_bench_busy || s_job.state.load() == JOB_RUNNING;
+    portEXIT_CRITICAL(&s_mux);
+    return !busy;
+}
+}  // namespace
+
+extern "C" esp_err_t mpx_policy_reload_getup(char *why, int why_len)
+{
+    // Not loaded yet: the first initialization reads the uploaded file (and refuses it the same way)
+    if (!s_ready.load(std::memory_order_acquire)) {
+        const esp_err_t e = mpx_policy_init();
+        if (e != ESP_OK) {
+            std::snprintf(why, why_len, "policy initialization failed: %s", esp_err_to_name(e));
+            return e;
+        }
+    } else {
+        policy_lock();
+        if (!getup_slot_idle()) {
+            policy_unlock();
+            std::snprintf(why, why_len, "a run or a test is on");
+            return ESP_ERR_INVALID_STATE;
+        }
+        free_getup();
+        install_getup();
+        policy_unlock();
+    }
+    mpx_policy_status_t st;
+    portENTER_CRITICAL(&s_mux);
+    st = s_st;
+    portEXIT_CRITICAL(&s_mux);
+    if (st.getup_custom) return ESP_OK;
+    // refused: the built-in one stays, and the file goes (so no start tries it again)
+    std::snprintf(why, why_len, "%s", st.getup_error[0] ? st.getup_error : "the uploaded get-up was not loaded");
+    std::remove(MPX_POLICY_CUSTOM_GETUP_FILE);
+    return ESP_ERR_INVALID_ARG;
+}
+
+extern "C" esp_err_t mpx_policy_forget_getup(char *why, int why_len)
+{
+    policy_lock();
+    if (!getup_slot_idle()) {
+        policy_unlock();
+        std::snprintf(why, why_len, "a run or a test is on");
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::remove(MPX_POLICY_CUSTOM_GETUP_FILE);
+    if (s_ready.load(std::memory_order_acquire)) {
+        free_getup();
+        install_getup();
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_st.getup_custom = false;
+    portEXIT_CRITICAL(&s_mux);
+    policy_unlock();
+    ESP_LOGI(TAG, "uploaded get-up removed: the built-in one from now on");
+    return ESP_OK;
 }
 
 extern "C" esp_err_t mpx_policy_climb(bool force, char *why, int why_len)
@@ -3578,7 +3906,40 @@ extern "C" void mpx_policy_get_status(mpx_policy_status_t *out)
     constexpr uint32_t caps_int = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     out->ram_free = static_cast<uint32_t>(heap_caps_get_free_size(caps_int));
     out->ram_min_free = static_cast<uint32_t>(heap_caps_get_minimum_free_size(caps_int));
-    out->ram_largest = static_cast<uint32_t>(heap_caps_get_largest_free_block(caps_int));
+    /* heap_caps_get_largest_free_block() walks every block of the internal
+     * heap under the heap's lock, a critical section: about 20 ms with
+     * interrupts off on the caller's core. Called for every status reply (the
+     * app's and `mpx rl run`'s 250 ms keepalives), it froze core 0 three times
+     * a second during a run: the RL tick (esp_timer, core 0) skipped a step
+     * every ~360 ms and the IMU task fell behind ("IMU sample invalid").
+     * Found with CONFIG_APP_STALL_PROBE. Measure it only while idle, at most
+     * every 5 s; during a run report the value from before it. */
+    static uint32_t s_ram_largest = 0;
+    static int64_t s_ram_largest_us = 0;
+    const int64_t now_us = esp_timer_get_time();
+    if (out->state == MPX_POLICY_IDLE && (s_ram_largest_us == 0 || now_us - s_ram_largest_us >= 5000000)) {
+        s_ram_largest = static_cast<uint32_t>(heap_caps_get_largest_free_block(caps_int));
+        s_ram_largest_us = now_us;
+    }
+    out->ram_largest = s_ram_largest;
+    // Nothing loaded since boot: what the selected built-in is, from its header (no load, no checksum)
+    if (!out->skill_known) {
+        const int sel = s_builtin_sel >= 0 ? s_builtin_sel : default_builtin_index();
+        if (sel < N_BUILTINS && skill_status_peek(BUILTINS[sel].start,
+                                                  static_cast<size_t>(BUILTINS[sel].end - BUILTINS[sel].start))) {
+            portENTER_CRITICAL(&s_mux);
+            const mpx_policy_state_t st = out->state;
+            const uint32_t lf = out->ram_free, lm = out->ram_min_free, ll = out->ram_largest;
+            const bool ar = out->auto_right;
+            *out = s_st;
+            out->state = st;
+            out->ram_free = lf;
+            out->ram_min_free = lm;
+            out->ram_largest = ll;
+            out->auto_right = ar;
+            portEXIT_CRITICAL(&s_mux);
+        }
+    }
     policy_unlock();
 }
 

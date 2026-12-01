@@ -38,6 +38,23 @@ make OMNIRL=/path/to/omniRL POLICY=bam_t5ub06_stops_v1
 Expected: `max |dd diff| 0` (the same servo targets every step) and errors of
 about 1e-6 on the observation and the network.
 
+## The skill contract (version 2 files)
+
+`export_mpxp.py` writes version 2 files by default: a skill block says which
+inputs the network reads and how the robot runs it (continuous, one-shot,
+after a fall), from the policy's meta or `--mode`, `--length`, `--inputs`, ...
+(`--format 1`: the old file, for older firmware). The contract and its hard
+limits: [docs/RL_SKILL_CONTRACT.md](../../docs/RL_SKILL_CONTRACT.md). Its tests:
+
+```bash
+cd tools/policy/host_test
+python3 test_skill.py /path/to/mini_pupper_4_rl   # builds host_skill with cc, needs numpy
+```
+
+Expected: `0 differ from the old code` for every version 1 layout and the
+built-in policies, both formats of mini_pupper_4_rl's walker and get-up the
+same, and `all passed`.
+
 ## A climb policy (onto a box)
 
 omniRL's climb (`climb_track.py --residual-deg`, the climb7 residual RL: a small correction the network adds to

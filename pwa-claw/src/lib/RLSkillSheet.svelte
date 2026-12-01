@@ -1,12 +1,16 @@
 <script>
   /**
-   * One RL skill, opened from the Store or Skills: a walk policy that runs on
-   * the robot itself (firmware /v1/policy, the same runtime as Settings → RL
-   * walk). Pick how to run it, the speed, the weights' precision and for how
-   * long, then Start / Stop. While it runs this sheet steers it (the robot's
-   * dead-man stops it within 2 s if the app goes quiet); closing it stops it.
+   * One RL skill, opened from the Store or Skills: a policy that runs on the
+   * robot itself (firmware /v1/policy, the same runtime as Settings → RL
+   * walk). What the sheet offers comes from the robot's description of the
+   * skill (GET /v1/policy "skill", the file's skill block:
+   * docs/RL_SKILL_CONTRACT.md): a walk gets the stick or a forward speed and
+   * a duration; a one-shot (a jump, a trick) and a get-up just Start / Stop.
+   * While it runs this sheet steers it (the robot's dead-man stops it within
+   * 2 s if the app goes quiet); closing it stops it.
    *
-   * @prop skill   an entry of RL_SKILLS (rlSkills.js)
+   * @prop skill   an entry of RL_SKILLS (rlSkills.js), the uploaded "custom" one, or the uploaded get-up
+   *               (kind "getup": runs with the Get up action, not from the walk slot)
    * @prop onClose () => void
    */
   import { untrack } from "svelte";
@@ -49,32 +53,54 @@
   let dragging = false;
 
   const available = $derived(!!st && st.available !== false);
-  const has = $derived(available && Array.isArray(st.builtins) && st.builtins.includes(skill.policy));
-  const mine = $derived(has && !!st.loaded && st.builtin === skill.policy);
+  const isGetup = untrack(() => skill.kind === "getup");   // the uploaded get-up: no walk slot, the Get up action
+  const has = $derived(available && (isGetup ? !!st.getup_custom
+    : Array.isArray(st.builtins) && st.builtins.includes(skill.policy)));
+  const mine = $derived(has && (isGetup || (!!st.loaded && st.builtin === skill.policy)));
+  // What the robot says this skill is (firmware without the skill contract: a walk, as before)
+  const sk = $derived(isGetup ? { mode: "after_fall", controls: "start_stop", title: st?.getup_name || "" }
+    : (has && st.builtin === skill.policy && st.skill && st.skill.mode ? st.skill : null));
+  const startStop = $derived(sk?.controls === "start_stop");
+  const forwardOnly = $derived(sk?.controls === "forward");
+  const oneshot = $derived(sk?.mode === "oneshot");
+  const shownTitle = $derived(skill.policy === "custom" && sk?.title ? sk.title : skill.title);
+  const shownDesc = $derived(skill.policy === "custom" && sk?.summary ? sk.summary : skill.description);
+  $effect(() => { if (forwardOnly && mode !== "forward") mode = "forward"; });
   const active = $derived(!!st?.active);
-  const ours = $derived(active && mine);
+  // Our run was accepted but the robot may not report it active yet: the run
+  // request's reply comes before the run task starts, and the idle poll only
+  // looks every 2 s. The robot's 2 s dead-man counts from the run request, so
+  // the keepalive must start at once, not when the poll notices the run.
+  let runRequested = $state(false);
+  const seen = { active: false };   // plain flag, not UI state
+  const ours = $derived(mine && (active || runRequested));
+  $effect(() => {
+    if (!runRequested) { seen.active = false; return; }
+    if (active) seen.active = true;
+    else if (seen.active) { runRequested = false; seen.active = false; }   // the run ended
+  });
   const max = $derived(mine && Array.isArray(st.cmd_max) ? st.cmd_max : [0.12, 0.1, 0.6]);
   const omniOk = $derived(!mine || !!st.omni);
   const otherRobot = $derived(mine && !!st.robot && !!st.this_robot && st.robot !== st.this_robot);
   const scale = $derived(speedPct / 100);
-  const cmd = $derived(mode === "forward"
+  const cmd = $derived(startStop ? [0, 0, 0] : mode === "forward"
     ? [Math.min(fwdSpeed, max[0]), 0, 0]
     : [
         +(sy * max[0] * scale).toFixed(3),
         omniOk ? +(-sx * max[1] * scale).toFixed(3) : 0,
         omniOk ? +(-turn * max[2] * scale).toFixed(3) : 0,
       ]);
-  const PHASE = {
+  const PHASE = $derived({
     idle: "Ready",
     prep: "Getting ready · keep it still",
     ramp_in: "Moving to the stand",
     hold_in: "Holding the stand",
-    run: "Walking",
+    run: oneshot ? `${shownTitle}${st?.skill?.phase ? ` · ${Math.round(st.skill.phase * 100)}%` : ""}` : "Walking",
     ramp_out: "Stopping",
     hold_out: "Stopping",
     getup: "Getting up",
     climb: "Climbing",
-  };
+  });
 
   function say(m, bad = false) { msg = m; msgBad = bad; }
 
@@ -85,7 +111,9 @@
       body: JSON.stringify(body),
     });
     const j = await r.json().catch(() => null);
-    if (j && j.available !== undefined) st = j;
+    // A keepalive's reply ("live": only what changes during a run) is merged into the full status; others replace it.
+    if (j?.live) st = st ? { ...st, ...j, skill: st.skill ? { ...st.skill, phase: j.skill_phase } : st.skill } : st;
+    else if (j && j.available !== undefined) st = j;
     return { r, j };
   }
 
@@ -103,8 +131,8 @@
   // Open: read the robot, then load this skill's policy if the robot is idle with another one.
   async function init() {
     await load();
-    if (has && !st.active && !mine) await selectPolicy();
-    if (mine) ownCal = !!st.own_calibration;
+    if (has && !isGetup && !st.active && !mine) await selectPolicy();
+    if (mine && !isGetup) ownCal = !!st.own_calibration;
   }
   $effect(() => { untrack(() => init()); });
 
@@ -173,13 +201,20 @@
     busy = true;
     sx = sy = turn = 0;
     try {
-      const { r, j } = await call({
-        action: "run", seconds, vx: 0, vy: 0, wz: 0, hold: 2, dry: false,
-        // A skill runs on any robot: one trained for another model (SKU1 on an SKU2 build) is let through.
-        force: otherRobot, log: false, own_calibration: ownCal,
-      });
-      if (r.ok) say("Starting. Keep the robot still for 1 s.");
-      else say(j?.error ? `The robot said no: ${j.error}` : `The robot said no (HTTP ${r.status}).`, true);
+      const { r, j } = await call(isGetup
+        ? { action: "getup", force: true, log: false }
+        : {
+            // a one-shot's length is its own (the robot ignores `seconds` for it)
+            action: "run", seconds: startStop && !oneshot ? 0 : seconds, vx: 0, vy: 0, wz: 0, hold: 2, dry: false,
+            // A skill runs on any robot: one trained for another model (SKU1 on an SKU2 build) is let through.
+            force: otherRobot, log: false, own_calibration: ownCal,
+          });
+      if (r.ok) {
+        runRequested = true;
+        say(isGetup ? "Getting up. Keep clear of the legs." : "Starting. Keep the robot still for 1 s.");
+        // Never became active (refused later, or the robot restarted): stop feeding it.
+        setTimeout(() => { if (runRequested && !seen.active) runRequested = false; }, 5000);
+      } else say(j?.error ? `The robot said no: ${j.error}` : `The robot said no (HTTP ${r.status}).`, true);
     } catch {
       say("The robot did not answer.", true);
     }
@@ -188,6 +223,7 @@
 
   async function stop() {
     sx = sy = turn = 0;
+    runRequested = false;
     try {
       await call({ action: "stop" });
       say("Stopping: it ramps to the stand, then hands back to the normal gait.");
@@ -199,6 +235,20 @@
   async function close() {
     if (ours) await stop();
     onClose?.();
+  }
+
+  // The uploaded get-up: back to the one built into the firmware
+  async function useBuiltinGetup() {
+    if (busy || active) return;
+    busy = true;
+    try {
+      const { r, j } = await call({ action: "getup_builtin" });
+      if (r.ok) { say("The built-in get-up is back."); onClose?.(); }
+      else say(j?.error || "Could not switch.", true);
+    } catch {
+      say("The robot did not answer.", true);
+    }
+    busy = false;
   }
 
   // The stick pad
@@ -236,7 +286,7 @@
       </span>
       <div class="title">
         <span class="kicker">RL skill · runs on the robot</span>
-        <h2 id="rl-sheet-title">{skill.title}</h2>
+        <h2 id="rl-sheet-title">{shownTitle}</h2>
         <span class="sub">Trained for {ROBOT_NAME[skill.robot] || skill.robot} · {skill.author}</span>
       </div>
       <button type="button" class="close" onclick={close} aria-label="Close">
@@ -244,28 +294,51 @@
       </button>
     </header>
 
-    <p class="desc">{skill.description}</p>
+    <p class="desc">{shownDesc}</p>
 
     {#if !st}
       <p class="muted">{reachable ? "Asking the robot…" : "Can't reach the robot. Is it on and on the same Wi‑Fi?"}</p>
     {:else if !available}
       <p class="msg bad">This firmware was built without the RL walk, so RL skills can't run on it.</p>
     {:else if !has}
-      <p class="msg bad">This robot's firmware doesn't include this policy ({skill.policy}). Flash a build with it to run it.</p>
+      <p class="msg bad">{isGetup ? "No uploaded get-up on this robot any more." : `This robot's firmware doesn't include this policy (${skill.policy}). Flash a build with it to run it.`}</p>
     {:else}
       <div class="status" class:on={ours}>
         <span class="dot" class:walk={ours && st.phase === "run"} class:busy={active && !(ours && st.phase === "run")}></span>
         <span class="status-txt">
           <b>{active ? (ours ? PHASE[st.phase] || st.phase : "Another RL run is on") : mine ? "Ready" : "Not loaded yet"}</b>
-          <span>{mine ? `${st.name} · ${st.weight_bits}-bit · ${kb(st.weights_bytes || 0)}` : "Loads when you start"}{ours && st.phase === "run" ? ` · ${cmd[0].toFixed(2)} m/s` : ""}</span>
+          <span>{isGetup ? "Your get-up · from where the robot lies to the stand" : mine && st.loaded ? `${st.name} · ${st.weight_bits}-bit · ${kb(st.weights_bytes || 0)}` : "Loads when you start"}{ours && st.phase === "run" && !startStop ? ` · ${cmd[0].toFixed(2)} m/s` : ""}</span>
         </span>
       </div>
 
-      {#if !active}
+      {#if !active && startStop}
+        <section class="group what">
+          <p><b>{isGetup ? "Gets up" : oneshot ? "Runs once" : "Runs until you press Stop"}</b>
+            {isGetup ? "from its back or a side, then stands and hands back."
+              : oneshot ? `It stands, does its motion (${Number(sk?.length_s || 0).toFixed(1)} s), settles, then stands again.`
+              : "It stands, then runs; Stop brings it back to the stand."}</p>
+          {#if sk?.inputs?.length}<p class="hint">Senses: {sk.inputs.join(", ").replaceAll("_", " ")}</p>{/if}
+        </section>
+        {#if !isGetup}
+          <section class="group">
+            <div class="row">
+              <span class="row-txt">
+                <b>Use my calibration</b>
+                <span>{ownCal ? "Your robot's offsets (Settings → Calibration)" : "The offsets saved in the policy"}</span>
+              </span>
+              <button type="button" class="switch" class:on={ownCal} role="switch" aria-checked={ownCal} aria-label="Use my calibration" onclick={() => (ownCal = !ownCal)}><span class="knob"></span></button>
+            </div>
+          </section>
+        {:else}
+          <button type="button" class="link" disabled={busy} onclick={useBuiltinGetup}>Use the built-in get-up instead</button>
+        {/if}
+        <p class="safety">{isGetup ? "Clear space around it: the legs swing wide while it rolls over."
+          : sk?.on_stand ? "First runs: robot on a stand, feet off the ground." : "First runs: robot on a stand, feet off the ground. It stands up, holds, then runs."}</p>
+      {:else if !active}
         <section>
           <h3>How to run it</h3>
           <div class="seg" role="radiogroup" aria-label="How to run it">
-            {#if skill.modes.includes("omni")}
+            {#if skill.modes.includes("omni") && !forwardOnly}
               <button type="button" role="radio" aria-checked={mode === "omni"} class:on={mode === "omni"} onclick={() => (mode = "omni")}>
                 <b>Steer it</b><span>Stick: forward, sideways, turn</span>
               </button>
@@ -329,6 +402,8 @@
         </section>
 
         <p class="safety">First runs: robot on a stand, feet off the ground. It stands up, holds, then walks.</p>
+      {:else if ours && startStop}
+        <p class="muted">{isGetup ? "Getting up…" : oneshot ? `${shownTitle}: ${PHASE[st.phase] || st.phase}` : "Running. Press Stop to end it."}</p>
       {:else if ours && mode === "omni"}
         <section class="drive">
           <div
@@ -369,7 +444,7 @@
         <button type="button" class="go stop" onclick={stop}>Stop</button>
       {:else}
         <button type="button" class="go" disabled={busy || active} onclick={start}>
-          {busy ? "…" : mode === "forward" ? `Start · walk forward ${Math.min(fwdSpeed, max[0]).toFixed(2)} m/s` : "Start · steer it"}
+          {busy ? "…" : isGetup ? "Get up" : startStop ? `Start · ${shownTitle}` : mode === "forward" ? `Start · walk forward ${Math.min(fwdSpeed, max[0]).toFixed(2)} m/s` : "Start · steer it"}
         </button>
       {/if}
     </footer>
@@ -447,6 +522,10 @@
   .switch.on { background: var(--ink); }
   .knob { position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform var(--dur-fast); }
   .switch.on .knob { transform: translateX(20px); }
+  .what { padding: 12px 14px; gap: 6px; font-size: 14px; line-height: 1.45; color: #3F3C37; }
+  .what b { color: var(--ink); }
+  .link { align-self: flex-start; border: none; background: none; padding: 4px 0; font-size: 13px; font-weight: 750; color: var(--ink); text-decoration: underline; cursor: pointer; }
+  .link:disabled { opacity: 0.5; }
   .safety { font-size: 12px; color: #8A6D00; background: var(--mpx-yellow-soft); border-radius: 12px; padding: 10px 12px; }
 
   .drive { align-items: center; gap: 14px; }

@@ -152,6 +152,47 @@
     return power.resting ? `${when} · resting now` : when;
   });
 
+  // ── Walking top speed (/v1/robot/config sg_speed, mm/s) ──
+  // The built-in walk's speed at full stick. The firmware clamps it to
+  // 10..200 and saves it on the robot.
+  const SPEED_MIN = 10, SPEED_MAX = 200, SPEED_DEFAULT = 100;
+  let walkSpeed = $state(null);     // saved value from the robot
+  let speedDraft = $state(SPEED_DEFAULT);
+  let speedOpen = $state(false);
+  let speedBusy = $state(false);
+  let speedError = $state("");
+
+  async function loadSpeed() {
+    try {
+      const r = await fetch("/v1/robot/config", { cache: "no-store" });
+      if (!r.ok) return;
+      const cfg = await r.json();
+      if (Number.isFinite(cfg.sg_speed)) { walkSpeed = cfg.sg_speed; speedDraft = cfg.sg_speed; }
+    } catch { /* older firmware: no speed setting */ }
+  }
+  async function saveSpeed(v) {
+    const value = Math.max(SPEED_MIN, Math.min(SPEED_MAX, Math.round(Number(v))));
+    if (value === walkSpeed) return;
+    speedBusy = true;
+    speedError = "";
+    try {
+      const r = await fetch("/v1/robot/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sg_speed: value }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      await loadSpeed();                // what the robot actually stored
+    } catch (e) {
+      speedError = `Not saved (${e.message}). Try again.`;
+      speedDraft = walkSpeed ?? SPEED_DEFAULT;
+    }
+    speedBusy = false;
+  }
+  $effect(() => { loadSpeed(); });
+
+  const speedLabel = $derived(walkSpeed === null ? "Top speed of the walk" : `${walkSpeed} mm/s at full stick`);
+
   // ── Shut down / restart the Pi (/v1/pi/power -> tools/pi/pi_power.py) ──
   // phase: idle | confirm-shutdown | confirm-reboot | sending | done | error
   let piPower = $state({ phase: "idle", action: "", msg: "", gone: false });
@@ -235,6 +276,7 @@
 {#snippet iAi()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>{/snippet}
 {#snippet iCal()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 20l4-9 5 3 5-9"/><circle cx="9" cy="11" r="1.6" fill="currentColor"/><circle cx="14" cy="14" r="1.6" fill="currentColor"/></svg>{/snippet}
 {#snippet iStudio()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 4v16M12 4v16M18 4v16"/><path d="M4 9h4M10 14h4M16 7h4" stroke-width="2.6"/></svg>{/snippet}
+{#snippet iSpeed()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13l4-4"/><path d="M4.2 17a8 8 0 1 1 15.6 0"/></svg>{/snippet}
 {#snippet iRest()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>{/snippet}
 {#snippet iDisplay()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.5 10v4M15.5 10v4"/></svg>{/snippet}
 {#snippet iRl()}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="12" cy="18" r="2.2"/><path d="M8 7.5l3 8.5M16 7.5l-3 8.5M8.2 6h7.6"/></svg>{/snippet}
@@ -387,6 +429,33 @@
           {/if}
           {@render row({ icon: iCal, title: "Calibration", desc: "Line up each leg in 3D", onclick: () => (page = "calibration") })}
           {@render row({ icon: iStudio, title: "MangDang Servo Studio", desc: "Gains on the driver boards", onclick: () => (page = "studio") })}
+          {#if walkSpeed !== null}
+            {@render row({ icon: iSpeed, title: "Walking speed", desc: speedLabel, expanded: speedOpen, onclick: () => (speedOpen = !speedOpen) })}
+            {#if speedOpen}
+              <div class="rest">
+                <label class="speed">
+                  <span class="speed-value">{speedDraft} mm/s</span>
+                  <input
+                    type="range"
+                    min={SPEED_MIN}
+                    max={SPEED_MAX}
+                    step="10"
+                    bind:value={speedDraft}
+                    disabled={speedBusy}
+                    onchange={() => saveSpeed(speedDraft)}
+                    aria-label="Walking top speed in millimetres per second"
+                  />
+                  <span class="speed-ends"><span>Slow</span><span>Fast</span></span>
+                </label>
+                <div class="rest-actions">
+                  <button type="button" class="act" disabled={speedBusy || walkSpeed === SPEED_DEFAULT}
+                    onclick={() => { speedDraft = SPEED_DEFAULT; saveSpeed(SPEED_DEFAULT); }}>Default ({SPEED_DEFAULT})</button>
+                </div>
+                {#if speedError}<p class="note err">{speedError}</p>{/if}
+                <p class="note">How fast the built-in walk goes at full stick. Saved on the robot. Try a lower speed first on a new robot or a slippery floor.</p>
+              </div>
+            {/if}
+          {/if}
           {#if power}
             {@render row({ icon: iRest, title: "Rest when idle", desc: restLabel, expanded: restOpen, onclick: () => (restOpen = !restOpen) })}
             {#if restOpen}
@@ -472,6 +541,11 @@
   .act { height: 44px; border-radius: 22px; border: none; background: var(--ink); color: #fff; padding: 0 18px; font-size: 14px; font-weight: 700; cursor: pointer; }
   .act:disabled, .seg button:disabled { opacity: 0.6; }
   .note { font-size: 13px; line-height: 1.45; color: var(--sub); }
+  .note.err { color: #c62828; }
+  .speed { display: flex; flex-direction: column; gap: 6px; }
+  .speed-value { font-size: 15px; font-weight: 700; color: var(--ink); }
+  .speed input[type="range"] { width: 100%; accent-color: var(--ink); min-height: 32px; }
+  .speed-ends { display: flex; justify-content: space-between; font-size: 12px; color: var(--sub); }
   .note.strong { color: var(--ink); font-weight: 700; font-size: 14px; }
   .note.ok { color: #1E7B34; }
   .note.err { color: #B3261E; font-weight: 600; }

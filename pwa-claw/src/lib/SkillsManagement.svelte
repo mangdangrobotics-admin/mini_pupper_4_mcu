@@ -50,24 +50,46 @@
     } catch { rlBuiltins = null; }
   }
   $effect(() => { if (online) loadRl(); });
-  // A walk uploaded with the SDK (mpx rl upload -> POST /v1/policy/upload) is the policy "custom".
-  const customRl = (info) => ({
-    id: "rl_custom",
-    policy: "custom",
-    title: "Your uploaded policy",
-    tagline: "Uploaded with the SDK (mpx rl upload)",
+  // A skill uploaded with the SDK (mpx rl upload -> POST /v1/policy/upload) is the policy "custom"; the robot
+  // says what it is (GET /v1/policy "skill": its title, a walk or a one-shot) once it has been loaded.
+  const KIND_TEXT = { continuous: "Runs until you stop it", oneshot: "A motion, once", after_fall: "A get-up" };
+  const customRl = (info) => {
+    const sk = info?.builtin === "custom" && info?.skill ? info.skill : null;
+    return {
+      id: "rl_custom",
+      policy: "custom",
+      title: sk?.title || "Your uploaded policy",
+      tagline: sk ? `${KIND_TEXT[sk.mode] || "RL skill"} · uploaded with the SDK` : "Uploaded with the SDK (mpx rl upload)",
+      description: sk?.summary ||
+        "The policy you uploaded with the Mini Pupper 4 SDK. It runs on the robot's own chip at 50 Hz. " +
+        "Start it lifted on a stand the first time.",
+      robot: (info?.builtin === "custom" && info?.robot) || "your robot",
+      modes: ["omni", "forward"],
+      tags: ["custom"],
+      author: "You",
+      price: "Free",
+    };
+  };
+  // An uploaded get-up (a skill that runs after a fall) becomes the robot's get-up, not "custom".
+  const customGetupRl = (info) => ({
+    id: "rl_custom_getup",
+    kind: "getup",
+    policy: "getup",
+    title: "Your uploaded get-up",
+    tagline: "Gets the robot up · uploaded with the SDK",
     description:
-      "The walk policy you uploaded with the Mini Pupper 4 SDK. It runs on the robot's own chip at 50 Hz. " +
-      "Start it lifted on a stand the first time.",
-    robot: (info?.builtin === "custom" && info?.robot) || "your robot",
-    modes: ["omni", "forward"],
-    tags: ["custom"],
+      "The get-up you uploaded with the Mini Pupper 4 SDK. It replaces the built-in one: the Get up button, " +
+      "\"never stays down\" and \"always gets back up\" use it.",
+    robot: info?.this_robot || "your robot",
+    modes: [],
+    tags: ["custom", "getup"],
     author: "You",
     price: "Free",
   });
   const rlSkills = $derived([
     ...RL_SKILLS.filter((r) => rlBuiltins?.includes(r.policy)),
     ...(rlBuiltins?.includes("custom") ? [customRl(rlInfo)] : []),
+    ...(rlInfo?.getup_custom ? [customGetupRl(rlInfo)] : []),
   ]);
   let owned = $state([]);               // /v1/marketplace/robot/skills
   let catalog = $state({});             // skill id -> { description }
@@ -326,7 +348,7 @@
         {:else if rlSkills.length === 0}
           <div class="empty">
             <p class="empty-title">No RL skills on this robot</p>
-            <p class="empty-desc">RL skills are walk policies built into the firmware. See them in the Store; a firmware with the policy brings it here.</p>
+            <p class="empty-desc">RL skills are policies built into the firmware or uploaded with the SDK (mpx rl upload). See them in the Store; a firmware with the policy brings it here.</p>
             <button type="button" class="ghost" onclick={() => onNavigate?.("store")}>Go to the Store</button>
           </div>
         {:else}

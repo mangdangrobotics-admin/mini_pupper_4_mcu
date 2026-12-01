@@ -11,6 +11,7 @@ set(sources
     "network/wifi_sta.cc"
     "network/http_server.cc"
     "network/www_assets.cc"
+    "network/telemetry.cc"
     "network/crypto.cc"
     "network/chat_ws.cc"
     "network/marketplace_proxy.cc"
@@ -53,6 +54,7 @@ set(sources
     "platform/shared_i2c.cc"
     "util/trace_ring.cc"
     "util/sys_monitor.cc"
+    "util/stall_probe.cc"
     "lua/lua_vm.cc"
     "lua/lua_bindings.cc"
     "lua/lua_display.cc"
@@ -114,6 +116,12 @@ if(CONFIG_APP_POLICY_ENABLE)
         sku1v2_stairs sku1v2_405_stairs sku1v2_405_walk sku1v2_405v2_stairs
         sku2_stairs sku2_recovery sku1v2_recovery getup_sku1
     )
+        # sku2_* policies only in an SKU2 build (APP_POLICY_ROBOT): the
+        # SKU2 walker alone is 384 KB, which an SKU1 robot never runs and
+        # its 7 MB app slot cannot spare.
+        if(p MATCHES "^sku2_" AND NOT "${CONFIG_APP_POLICY_ROBOT}" STREQUAL "sku2")
+            continue()
+        endif()
         if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/rl/policies/${p}.mpxp")
             list(APPEND policy_files "rl/policies/${p}.mpxp")
             set(policy_have_${p} 1)

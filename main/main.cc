@@ -28,6 +28,7 @@
 #include "robot/robot.h"
 #include "sdk/wasm_host_functions.h"
 #include "util/sys_monitor.h"
+#include "util/stall_probe.h"
 #include "voice/voice_glue.h"
 #include "wasm/registry.h"
 #include "wasm/wasm_sandbox.h"
@@ -121,6 +122,13 @@ extern "C" void app_main(void)
 	}
 	log_internal_heap("boot");
 
+#if CONFIG_APP_STALL_PROBE
+	// ── Diagnostics: what freezes core 0 (util/stall_probe.cc) ──
+	if (!util::stall_probe_start()) {
+		ESP_LOGW(TAG, "Stall probe failed to start");
+	}
+#endif
+
 	// ── System monitor: CPU / RAM / task load to the log and the PWA ──
 	// First, so its log lines cover everything the rest of boot allocates.
 #if CONFIG_APP_SYSMON_ENABLE
@@ -200,8 +208,11 @@ extern "C" void app_main(void)
 
 	// ── Deploy embedded PWA assets to LittleFS ────────────────
 	if (!network::deploy_www_assets()) {
-		ESP_LOGE(TAG, "PWA asset deployment failed");
-		return;
+		// Storage full or damaged. Not a reason to stop: the HTTP server
+		// serves the app from the firmware's own copy, so the hotspot, the
+		// app, settings and the API keep working. Stopping here left a
+		// hotspot with nothing behind it.
+		ESP_LOGE(TAG, "PWA asset deployment failed -- the app is served from the firmware instead");
 	}
 
 	// ── Skill registry: what the installed .wasm files declare ─

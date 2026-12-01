@@ -43,7 +43,8 @@ This guide is divided into two halves:
 |---|---|
 | Four legs, three joints each | 12 servos: abduction (sideways), hip (forward/back) and knee. |
 | 320 × 240 screen | The face. Shows animated eyes, emotions, GIFs and drawings. |
-| Microphone and speaker | Wake word, voice chat, music. |
+| Microphone and speaker | Voice chat, music. |
+| WAKE button (SW3) | Starts and ends a voice conversation. Held for 3 s while switching on, it resets the hotspot to its open default. |
 | Wi-Fi (2.4 GHz) | Serves the phone app; joins your network for the Store and AI. |
 | USB port | Firmware flashing and serial logs. |
 | Raspberry Pi (MP4+) | ROS 2 / full reinforcement-learning link. |
@@ -73,7 +74,7 @@ and is the brain behind voice turns.
 | Poses, jump, stretches, built-in moves | Home / All moves |
 | Emotions and GIF animations | Display, or by asking Pupper |
 | Two-way chat | Chat |
-| Hands-free voice | Wake word or the Chat microphone |
+| Hands-free voice | The WAKE button or the Chat microphone |
 | Install moves and web skills | Skills / Store / Files |
 | Play music | Settings › AI & Voice, or by voice |
 | Calibrate legs, flip the screen, change brightness | Settings |
@@ -316,7 +317,7 @@ Tap a move to run it. Moves are organised in **All moves**:
 - Tap **+** to create a custom action.
 - Use the search box when the list gets long.
 
-A move takes over the robot while it runs. Wake word, voice and music are
+A move takes over the robot while it runs. Voice and music are
 stopped, and a second skill is refused rather than queued. This is deliberate:
 one program owns the legs at a time.
 
@@ -477,15 +478,17 @@ actions ask for confirmation before doing anything destructive.
 
 ### 8.2 Voice
 
-Tap the **microphone** in the Chat tab, or say **"Hi ESP"**. The voice panel 
-shows what is happening:
+Press the robot's **WAKE button (SW3)**, or tap the **microphone** in the Chat tab.
+There is no wake word: a conversation starts only from the button or the app, so
+the robot never listens on its own. A short beep means it is listening. Press the
+button again to end the conversation. The voice panel shows what is happening:
 
 | Status | Meaning |
 |---|---|
 | **Listening — speak naturally** | The microphone is open. |
 | **Pupper is thinking** | The turn is being processed. |
 | **Speaking — you can interrupt** | The answer is playing; start talking to interrupt. |
-| **Ready for a follow-up** | You can continue without saying the wake word again. |
+| **Ready for a follow-up** | Keep talking without pressing anything. If you say nothing, the conversation ends; press the button to start a new one. |
 
 Use **Start talking**, **Speak again**, **Interrupt & speak**, and **End voice
 chat** to control the session. You can also end a session by saying the equivalent of
@@ -537,7 +540,7 @@ Music is part of the voice/AI settings, but it also works without a chat:
 
 - **Settings › AI & Voice › Music** lets you pick a genre or paste a stream URL,
   then **Play** or **Stop**.
-- By voice: *"Hi ESP, play some jazz."*
+- By voice: press the WAKE button, then say *"Play some jazz."*
 - Music stops when a skill takes over the robot, when you start a voice turn, or
   when you stop it.
 
@@ -588,6 +591,9 @@ a volume slider.
 
 - **Control scheme** switches between PS4 and Haris. The choice is saved on the
   robot, so it follows you to another phone.
+- **Walking speed** sets how fast the built-in walk goes at full stick, from
+  10 to 200 mm/s (default 100). It is saved on the robot. Try a lower speed
+  first on a new robot or a slippery floor.
 - **Rest when idle** puts the body down and switches the servos off after the
   chosen idle time. Any move, the controller, or **Stand up now** wakes it.
   Resting is good for the servos and the battery.
@@ -869,8 +875,8 @@ your Wi-Fi, pass its LAN IP with `--ip` or set `MPX_HOST`. The port defaults to
 You can also upload from the phone with **Settings › Files on the robot**, then
 press **Run** there.
 
-A move skill runs in the WASM sandbox. While it runs it owns the robot: voice,
-wake word and music are stopped, and a second skill is refused. Design it to
+A move skill runs in the WASM sandbox. While it runs it owns the robot: voice
+and music are stopped, and a second skill is refused. Design it to
 finish and return.
 
 ### 11.3 A web skill
@@ -1004,7 +1010,8 @@ image you flashed, and the exact commands you ran. Do not paste guesses.
 
 ### Privacy
 
-- The microphone is used for the wake word and voice chat. When AI is **off**,
+- The microphone is used only during a voice conversation, which you start with
+  the WAKE button or the app. There is no always-on wake word. When AI is **off**,
   it is not used for AI.
 - A voice turn sends audio to the MangDang gateway for speech recognition and
   speech synthesis. In **My own AI account** mode, text chat goes to your
@@ -1026,7 +1033,7 @@ image you flashed, and the exact commands you ran. Do not paste guesses.
 | Wi-Fi | 2.4 GHz only |
 | Screen | 320 × 240, landscape |
 | GIF upload | 320 × 240 or smaller, under 600 KB |
-| Wake word | **Hi ESP** |
+| Voice conversation | WAKE button (SW3) or the Chat microphone; no wake word |
 | Control scheme | PS4 |
 | AI mode | MangDang AI |
 | Chat brain | Pupper (local agent) |

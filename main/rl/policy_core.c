@@ -26,6 +26,13 @@ _Static_assert(offsetof(mpxp_dec_t, filter_alpha) == 40, "decoder block layout")
 _Static_assert(offsetof(mpxp_dec_t, target_end_deg) == 300, "decoder block layout");
 _Static_assert(offsetof(mpxp_dec_t, heading_wz_max) == 388, "decoder block layout");
 _Static_assert(offsetof(mpxp_dec_t, track_margin_deg) == 392, "decoder block layout");
+_Static_assert(sizeof(mpxp_skill_t) == 340, "skill block layout (export_mpxp.py SKL_WORDS 85)");
+_Static_assert(offsetof(mpxp_skill_t, title) == 12, "skill block layout");
+_Static_assert(offsetof(mpxp_skill_t, mode) == 140, "skill block layout");
+_Static_assert(offsetof(mpxp_skill_t, length_s) == 156, "skill block layout");
+_Static_assert(offsetof(mpxp_skill_t, n_inputs) == 176, "skill block layout");
+_Static_assert(offsetof(mpxp_skill_t, inputs) == 180, "skill block layout");
+_Static_assert(POL_OBS * POL_HIST_MAX <= POL_IN_MAX, "a version 1 file's longest input");
 
 #define DEG2RAD (M_PI / 180.0)   /* np.radians */
 #define RAD2DEG (180.0 / M_PI)   /* np.degrees */
@@ -117,6 +124,173 @@ static const char *parse_dec(const float *p, size_t avail, pol_net_t *out, size_
     return NULL;
 }
 
+/* ── the input blocks ────────────────────────────────────────────────── */
+
+static const char *const IN_NAMES[POL_IN_COUNT] = {
+    "?", "gyro", "gravity", "command", "phase", "clock", "joint_pos", "joint_vel", "prev_action", "heading_err", "zero",
+};
+
+const char *pol_input_name(uint32_t id)
+{
+    return id > 0 && id < POL_IN_COUNT ? IN_NAMES[id] : "?";
+}
+
+/* An input block's size in floats, or 0 if the block (or its param) is not valid. */
+static int in_size(uint32_t id, float param)
+{
+    switch (id) {
+    case POL_IN_GYRO: case POL_IN_GRAVITY: case POL_IN_COMMAND: case POL_IN_PHASE: return 3;
+    case POL_IN_CLOCK: return (isfinite(param) && param > 0.0f && param <= 10.0f) ? 2 : 0;
+    case POL_IN_JOINT_POS: case POL_IN_JOINT_VEL: case POL_IN_PREV_ACTION: return POL_N;
+    case POL_IN_HEADING_ERR: return 1;
+    case POL_IN_ZERO: return (param >= 1.0f && param <= 48.0f && param == floorf(param)) ? (int)param : 0;
+    default: return 0;
+    }
+}
+
+static void prog_add(pol_prog_t *p, uint32_t id, float param)
+{
+    const int k = p->n++;
+    p->id[k] = (uint8_t)id;
+    p->param[k] = param;
+    p->size[k] = (uint8_t)in_size(id, param);
+    p->frame += p->size[k];
+}
+
+void pol_program_v1(const mpxp_header_t *h, bool has_dec, pol_prog_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    prog_add(p, POL_IN_GYRO, 0.0f);
+    prog_add(p, POL_IN_GRAVITY, 0.0f);
+    /* policy_run.cc policy_step(): what a version 1 file has always had in its three command inputs */
+    if (h->flags & MPXP_FLAG_GETUP) {
+        const bool phased = has_dec || ((h->flags & MPXP_FLAG_GETUP_PHASE) && h->cmd_max[0] > 0.0f);
+        if (phased) prog_add(p, POL_IN_PHASE, 0.0f);
+        else prog_add(p, POL_IN_ZERO, 3.0f);
+    } else if (h->flags & MPXP_FLAG_CLIMB) {
+        prog_add(p, POL_IN_PHASE, 0.0f);
+    } else {
+        prog_add(p, POL_IN_COMMAND, 0.0f);
+    }
+    prog_add(p, POL_IN_JOINT_POS, 0.0f);
+    prog_add(p, POL_IN_JOINT_VEL, 0.0f);
+    prog_add(p, POL_IN_PREV_ACTION, 0.0f);
+}
+
+void pol_skill_kind(const pol_net_t *net, uint32_t *mode, uint32_t *command, uint32_t *controls)
+{
+    const mpxp_skill_t *s = net->skill;
+    if (s) {
+        *mode = s->mode;
+        *command = s->command;
+        *controls = s->controls;
+        return;
+    }
+    const mpxp_header_t *h = net->h;
+    if (h->flags & MPXP_FLAG_GETUP) {
+        *mode = POL_MODE_AFTER_FALL;
+        *command = POL_CMD_NONE;
+        *controls = POL_UI_START_STOP;
+    } else if (h->flags & MPXP_FLAG_CLIMB) {
+        *mode = POL_MODE_ONESHOT;
+        *command = POL_CMD_NONE;
+        *controls = POL_UI_START_STOP;
+    } else {
+        *mode = POL_MODE_CONTINUOUS;
+        const bool loop = (h->flags & MPXP_FLAG_HEADING) || (net->dec && net->dec->heading_wz_max > 0.0f);
+        *command = loop ? POL_CMD_HEADING : POL_CMD_VELOCITY;
+        /* forward only: neither sideways nor turning (a terrain walk turns: its stick has no sideways, cmd_max[1] 0) */
+        *controls = ((h->flags & MPXP_FLAG_OMNI) || (h->flags & MPXP_FLAG_HEADING)) ? POL_UI_STICK : POL_UI_FORWARD;
+    }
+}
+
+/* The SKL1 block at `p` (`avail` bytes left): checked against the header, the other blocks and the hard limits,
+ * and indexed; *floats advanced past it. */
+static const char *parse_skill(const float *p, size_t avail, pol_net_t *out, size_t *floats)
+{
+    const mpxp_header_t *h = out->h;
+    if (avail < sizeof(mpxp_skill_t)) return "no skill block in a version 2 file";
+    const mpxp_skill_t *s = (const mpxp_skill_t *)p;
+    if (s->magic != MPXP_SKL_MAGIC || s->version != MPXP_SKL_VERSION) return "unsupported skill block";
+    if (s->words != sizeof(mpxp_skill_t) / 4) return "skill block: size does not match";
+    if (s->title[sizeof(s->title) - 1] != '\0' || s->summary[sizeof(s->summary) - 1] != '\0')
+        return "skill block: title or summary not terminated";
+    if (s->mode > POL_MODE_AFTER_FALL) return "skill block: unknown run mode (newer firmware needed)";
+    if (s->command > POL_CMD_HEADING) return "skill block: unknown command source (newer firmware needed)";
+    if (s->controls > POL_UI_START_STOP) return "skill block: unknown controls";
+    if (s->ui_flags & ~POL_UI_FLAG_STAND) return "skill block: unknown flags";
+    for (size_t i = 0; i < sizeof(s->reserved) / sizeof(s->reserved[0]); ++i)
+        if (s->reserved[i]) return "skill block: reserved fields set (newer firmware needed)";
+
+    /* the inputs */
+    if (s->n_inputs < 1 || s->n_inputs > POL_PROG_MAX) return "skill block: 1 to 16 input blocks";
+    pol_prog_t *pg = &out->prog;
+    memset(pg, 0, sizeof(*pg));
+    bool has_cmd = false, has_phase = false, has_head = false;
+    for (uint32_t i = 0; i < s->n_inputs; ++i) {
+        const uint32_t id = s->inputs[i].id;
+        if (in_size(id, s->inputs[i].param) == 0) {
+            if (id == 0 || id >= POL_IN_COUNT) return "skill block: unknown input block (newer firmware needed)";
+            return "skill block: bad input block parameter";
+        }
+        prog_add(pg, id, s->inputs[i].param);
+        if (pg->frame > POL_OBS_MAX) return "skill block: more than 64 inputs";
+        has_cmd |= id == POL_IN_COMMAND;
+        has_phase |= id == POL_IN_PHASE;
+        has_head |= id == POL_IN_HEADING_ERR;
+    }
+    for (uint32_t i = s->n_inputs; i < POL_PROG_MAX; ++i)
+        if (s->inputs[i].id || s->inputs[i].param != 0.0f) return "skill block: input blocks past n_inputs";
+    if ((uint32_t)pg->frame * (uint32_t)pol_history(h) > POL_IN_MAX)
+        return "skill block: inputs x history over 768";
+    if (h->dims[0] != (uint32_t)(pg->frame * pol_history(h)))
+        return "the network's input size is not the skill's inputs (x its history)";
+
+    /* the command */
+    if (has_cmd != (s->command != POL_CMD_NONE)) return "skill block: a COMMAND input needs a command source, and back";
+    const bool loop = (h->flags & MPXP_FLAG_HEADING) || (out->dec && out->dec->heading_wz_max > 0.0f);
+    if ((s->command == POL_CMD_HEADING) != loop)
+        return "skill block: the heading command needs the heading loop (and the loop the heading command)";
+    if (has_head && s->command != POL_CMD_HEADING) return "skill block: HEADING_ERR needs the heading command";
+    if ((s->controls == POL_UI_START_STOP) != (s->command == POL_CMD_NONE))
+        return "skill block: Start/Stop-only controls exactly when there is no command";
+
+    /* the run mode */
+    const bool getup = (h->flags & MPXP_FLAG_GETUP) != 0, climb = (h->flags & MPXP_FLAG_CLIMB) != 0;
+    if ((s->mode == POL_MODE_AFTER_FALL) != getup) return "skill block: a get-up is exactly the after-a-fall mode";
+    if (climb && s->mode != POL_MODE_ONESHOT) return "skill block: a climb runs once";
+    if (s->mode != POL_MODE_ONESHOT &&
+        (s->settle_s != 0.0f || s->hold_in_s != 0.0f || s->tilt_grace_s != 0.0f))
+        return "skill block: settle, hold and tilt grace are a one-shot's";
+    if (s->mode != POL_MODE_CONTINUOUS && s->max_s != 0.0f) return "skill block: a run limit is a continuous skill's";
+    if (!(s->max_s >= 0.0f && s->max_s <= POL_HARD_RUN_S)) return "skill block: run limit over 3600 s";
+    if (s->mode == POL_MODE_ONESHOT) {
+        if (!(s->length_s > 0.0f && s->length_s <= POL_HARD_ONESHOT_S)) return "skill block: one-shot length not in (0, 10] s";
+        if (!(s->settle_s >= 0.0f && s->settle_s <= POL_HARD_SETTLE_S)) return "skill block: settle not in [0, 5] s";
+        if (!(s->hold_in_s >= 0.0f && s->hold_in_s <= POL_HARD_HOLD_IN_S)) return "skill block: hold not in [0, 10] s";
+        if (!(s->tilt_grace_s >= 0.0f && s->tilt_grace_s <= POL_HARD_TILT_GRACE_S))
+            return "skill block: tilt grace over the firmware's 0.6 s";
+        if (climb && !(fabsf(s->length_s - h->cmd_max[0]) < 1e-3f)) return "skill block: the climb's length differs";
+    } else if (!(s->length_s >= 0.0f && s->length_s <= 60.0f)) {
+        return "skill block: bad length";
+    }
+    if (has_phase) {
+        const bool clock = s->mode == POL_MODE_ONESHOT ||
+                           (getup && (out->dec || ((h->flags & MPXP_FLAG_GETUP_PHASE) && h->cmd_max[0] > 0.0f)));
+        if (!clock) return "skill block: a PHASE input needs a one-shot or a get-up with its phase clock";
+    }
+
+    /* the safety limits: the file's, within the firmware's */
+    if (!(h->step_limit_deg > 0.0f && h->step_limit_deg <= POL_HARD_STEP_LIMIT_DEG)) return "step limit over the firmware's 30 deg";
+    if (!getup && !(h->tilt_limit_deg > 0.0f && h->tilt_limit_deg <= POL_HARD_TILT_LIMIT_DEG))
+        return "tilt stop over the firmware's 75 deg";
+    if (!(h->cap_ma > 0.0f && h->cap_ma <= POL_HARD_CAP_MA)) return "current cap over the firmware's 2000 mA";
+
+    out->skill = s;
+    *floats += sizeof(mpxp_skill_t) / 4;
+    return NULL;
+}
+
 const char *pol_parse(const void *data, size_t len, pol_net_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -124,13 +298,17 @@ const char *pol_parse(const void *data, size_t len, pol_net_t *out)
     if (((uintptr_t)data & 3u) != 0) return "not 4-byte aligned";
     const mpxp_header_t *h = (const mpxp_header_t *)data;
     if (h->magic != MPXP_MAGIC) return "not a policy file (no MPXP magic)";
-    if (h->version != MPXP_VERSION) return "unsupported policy file version";
+    if (h->version != MPXP_VERSION && h->version != MPXP_VERSION_SKILL)
+        return "unsupported policy file version (newer firmware needed)";
+    const bool v2 = h->version == MPXP_VERSION_SKILL;
     if (h->total_size != len) return "size does not match the header (truncated?)";
     if (pol_crc32((const uint8_t *)data + 16, len - 16) != h->crc32) return "checksum mismatch";
     if (h->n_layers < 1 || h->n_layers > MPXP_MAX_LAYERS) return "bad layer count";
     if (h->history > POL_HIST_MAX) return "observation history too long";
-    if (h->dims[0] != (uint32_t)(POL_OBS * pol_history(h)) || h->dims[h->n_layers] != POL_ACT)
+    if (h->dims[h->n_layers] != POL_ACT) return "the network's output is not 12";
+    if (!v2 && h->dims[0] != (uint32_t)(POL_OBS * pol_history(h)))
         return "network is not 45 (x its history) -> 12";
+    if (v2 && (h->dims[0] == 0 || h->dims[0] > POL_IN_MAX)) return "the network's input over 768";
     if (h->activation != MPXP_ACT_ELU) return "unsupported activation";
     if (h->n_cfg > MPXP_MAX_CFG) return "bad servo configuration";
     if (!(h->ctrl_dt > 0.0f) || !(h->state_dt > 0.0f)) return "bad control period";
@@ -165,11 +343,19 @@ const char *pol_parse(const void *data, size_t len, pol_net_t *out)
         if (!(h->cmd_max[0] > 0.0f)) return "a climb policy needs its length";
     }
     if (h->flags & MPXP_FLAG_DECODER) {
+        if (MPXP_HEADER_SIZE + floats * sizeof(float) > len) return "no decoder block in the file";
         const char *e = parse_dec(p + floats, len - MPXP_HEADER_SIZE - floats * sizeof(float), out, &floats);
         if (e) return e;
     }
-    if (MPXP_HEADER_SIZE + floats * sizeof(float) != len) return "layer sizes do not add up to the file";
     out->h = h;
+    if (v2) {
+        if (MPXP_HEADER_SIZE + floats * sizeof(float) > len) return "no skill block in a version 2 file";
+        const char *e = parse_skill(p + floats, len - MPXP_HEADER_SIZE - floats * sizeof(float), out, &floats);
+        if (e) return e;
+    } else {
+        pol_program_v1(h, out->dec != NULL, &out->prog);
+    }
+    if (MPXP_HEADER_SIZE + floats * sizeof(float) != len) return "layer sizes do not add up to the file";
     out->max_width = width;
     return NULL;
 }
@@ -786,6 +972,52 @@ void pol_observe(const double gyro_body[3], const double gravity_body[3], const 
     }
 }
 
+void pol_observe_prog(const pol_prog_t *prog, const pol_obs_src_t *src, float *obs)
+{
+    int o = 0;
+    for (int k = 0; k < prog->n; ++k) {
+        switch (prog->id[k]) {
+        case POL_IN_GYRO:
+            for (int i = 0; i < 3; ++i) obs[o + i] = (float)src->gyro[i];
+            break;
+        case POL_IN_GRAVITY:
+            for (int i = 0; i < 3; ++i) obs[o + i] = (float)src->gravity[i];
+            break;
+        case POL_IN_COMMAND:
+            for (int i = 0; i < 3; ++i) obs[o + i] = (float)src->cmd[i];
+            break;
+        case POL_IN_PHASE:
+            for (int i = 0; i < 3; ++i) obs[o + i] = (float)src->phase[i];
+            break;
+        case POL_IN_CLOCK: {
+            const double a = 2.0 * M_PI * (double)prog->param[k] * src->t_s;
+            obs[o] = (float)sin(a);
+            obs[o + 1] = (float)cos(a);
+            break;
+        }
+        case POL_IN_JOINT_POS:
+            for (int i = 0; i < POL_N; ++i) obs[o + i] = (float)src->pos[i];
+            break;
+        case POL_IN_JOINT_VEL:
+            for (int i = 0; i < POL_N; ++i) obs[o + i] = (float)src->vel[i];
+            break;
+        case POL_IN_PREV_ACTION:
+            for (int i = 0; i < POL_ACT; ++i) obs[o + i] = (float)src->prev_action[i];
+            break;
+        case POL_IN_HEADING_ERR: {
+            /* mini_pupper_4_rl policy.heading_obs */
+            const double e = clampd(src->heading_err, -POL_HEADING_OBS_CLIP, POL_HEADING_OBS_CLIP);
+            obs[o] = (float)(e / POL_HEADING_OBS_CLIP);
+            break;
+        }
+        default:   /* POL_IN_ZERO */
+            for (int i = 0; i < prog->size[k]; ++i) obs[o + i] = 0.0f;
+            break;
+        }
+        o += prog->size[k];
+    }
+}
+
 /* ── the observation history ─────────────────────────────────────────── */
 
 void pol_hist_reset(pol_hist_t *s, int length)
@@ -794,25 +1026,37 @@ void pol_hist_reset(pol_hist_t *s, int length)
     s->length = length < 1 ? 1 : (length > POL_HIST_MAX ? POL_HIST_MAX : length);
 }
 
-void pol_hist_stack(pol_hist_t *s, const float obs[POL_OBS], float *out)
+/* Frames of `frame` floats, `n` blocks of sizes `size` (the terms). */
+static void hist_stack(pol_hist_t *s, int frame, int n, const uint8_t *size, const float *obs, float *out)
 {
-    static const int term_start[7] = { 0, 3, 6, 9, 21, 33, 45 };   /* contract.py OBS_TERMS */
     const int L = s->length;
     if (!s->primed) {
-        for (int k = 0; k < L; ++k) memcpy(s->frames[k], obs, sizeof(float) * POL_OBS);
+        for (int k = 0; k < L; ++k) memcpy(s->buf + (size_t)k * frame, obs, sizeof(float) * (size_t)frame);
         s->primed = true;
     } else {
-        memmove(s->frames[0], s->frames[1], sizeof(float) * POL_OBS * (size_t)(L - 1));
-        memcpy(s->frames[L - 1], obs, sizeof(float) * POL_OBS);
+        memmove(s->buf, s->buf + frame, sizeof(float) * (size_t)frame * (size_t)(L - 1));
+        memcpy(s->buf + (size_t)(L - 1) * frame, obs, sizeof(float) * (size_t)frame);
     }
-    int o = 0;
-    for (int t = 0; t < 6; ++t) {
-        const int a = term_start[t], n = term_start[t + 1] - a;
+    int o = 0, a = 0;
+    for (int t = 0; t < n; ++t) {
+        const int m = size[t];
         for (int k = 0; k < L; ++k) {
-            memcpy(out + o, s->frames[k] + a, sizeof(float) * (size_t)n);
-            o += n;
+            memcpy(out + o, s->buf + (size_t)k * frame + a, sizeof(float) * (size_t)m);
+            o += m;
         }
+        a += m;
     }
+}
+
+void pol_hist_stack(pol_hist_t *s, const float obs[POL_OBS], float *out)
+{
+    static const uint8_t term_size[6] = { 3, 3, 3, 12, 12, 12 };   /* contract.py OBS_TERMS */
+    hist_stack(s, POL_OBS, 6, term_size, obs, out);
+}
+
+void pol_hist_stack_prog(pol_hist_t *s, const pol_prog_t *prog, const float *obs, float *out)
+{
+    hist_stack(s, prog->frame, prog->n, prog->size, obs, out);
 }
 
 /* ── the heading loop ────────────────────────────────────────────────── */

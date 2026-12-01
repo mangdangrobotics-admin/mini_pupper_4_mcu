@@ -65,6 +65,14 @@
   let dragging = false;
 
   const active = $derived(!!st?.active);
+  const START_ACTIONS = new Set(["run", "getup", "climb"]);
+  let runRequested = $state(false);   // a run was accepted; the robot may not say "active" yet
+  const seen = { active: false };   // plain flag, not UI state
+  $effect(() => {
+    if (!runRequested) { seen.active = false; return; }
+    if (active) seen.active = true;
+    else if (seen.active) { runRequested = false; seen.active = false; }   // the run ended
+  });
   const running = $derived(st?.phase === "run");
   const otherRobot = $derived(!!st && st.loaded && st.robot && st.robot !== st.this_robot);
   const max = $derived(st?.loaded && st.cmd_max ? st.cmd_max : [0.1, 0.1, 0.5]);
@@ -115,7 +123,18 @@
       body: JSON.stringify(body),
     });
     const j = await r.json().catch(() => null);
-    if (j && j.available !== undefined) st = j;
+    // A keepalive's reply ("live": only what changes during a run) is merged into the full status; others replace it.
+    if (j?.live) st = st ? { ...st, ...j, skill: st.skill ? { ...st.skill, phase: j.skill_phase } : st.skill } : st;
+    else if (j && j.available !== undefined) st = j;
+    // A run the robot accepted: feed its 2 s dead-man at once. The reply comes
+    // before the run task starts (active still false) and the idle poll only
+    // looks every 2 s, so waiting for "active" let the dead-man stop the run
+    // while it moved to the stand. A run without Wi-Fi needs no keepalive.
+    if (r.ok && START_ACTIONS.has(body.action) && !body.offline) {
+      runRequested = true;
+      setTimeout(() => { if (runRequested && !seen.active) runRequested = false; }, 5000);
+    }
+    if (body.action === "stop") runRequested = false;
     return { r, j };
   }
 
@@ -173,7 +192,7 @@
   // While a run is on: the stick every 250 ms (and the robot's dead-man).
   let inFlight = false;
   $effect(() => {
-    if (!active || away) return;
+    if (!(active || runRequested) || away) return;
     const t = setInterval(async () => {
       if (inFlight) return;
       inFlight = true;

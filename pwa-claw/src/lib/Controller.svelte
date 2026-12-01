@@ -151,7 +151,7 @@
     // motionCommands: slow responses would otherwise backlog stale poses and
     // delay a later gait stop or roll-neutral command.
     lookSending = true;
-    fetch(`/v1/robot/look?yaw=${yaw}&pitch=${pitch}`, { cache: "no-store" })
+    fetch(`/v1/robot/look?yaw=${yaw}&pitch=${pitch}`, { method: "POST", cache: "no-store" })
       .then((r) => { if (r.status === 404) lookPadOk = false; })
       .catch(() => {})
       .finally(() => {
@@ -378,7 +378,7 @@
     rollPending++;
     return (async () => {
       await joyInFlight; // finish the last walking packet before taking over
-      await queueMotionCommand(`/v1/robot/attitude?roll=${roll}&speed_dps=60`, { cache: "no-store" });
+      await queueMotionCommand(`/v1/robot/attitude?roll=${roll}&speed_dps=60`, { method: "POST", cache: "no-store" });
     })().finally(() => { rollPending--; });
   }
 

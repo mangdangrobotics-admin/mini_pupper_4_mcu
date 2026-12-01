@@ -1,7 +1,7 @@
 # Mini Pupper 4 firmware: flashing guide
 
 Put the robot's firmware on its ESP32-S3 from a web browser, with one `.bin` file from the
-[Releases](https://github.com/mangdangroboticsclub/minipupper_4_mcu/releases) page. No software
+[Releases](https://github.com/mangdangroboticsclub/mini_pupper_4_mcu/releases) page. No software
 to install. It works the same way for **SKU1** and **SKU2**: only the file name changes.
 
 | | What it does | Use it |
@@ -140,7 +140,8 @@ python -m esptool --chip esp32s3 -p COM17 -b 460800 write_flash 0x0 MPX-Dog_SKU1
 | `Failed to connect` | as above; or put the ESP32 in download mode: hold **BOOT**, press and release **RESET**, release **BOOT**, then Connect again |
 | Stops halfway / `Timed out` | choose Baudrate `115200` and try again |
 | The log says `at 0x1000` (below) | the address was left at the default: do a [clean install](#b-clean-install) |
-| Robot does not start, hotspot missing, asks for a password, or the app does not open | do a [clean install](#b-clean-install) |
+| The hotspot asks for a password nobody knows | hold the robot's **WAKE button (SW3)** while switching it on, and keep holding for 3 s: the hotspot goes back to its open default. Calibration, Wi-Fi and skills stay. (Firmware after 2026-11-30.) |
+| Robot does not start, hotspot missing, or the app does not open | do a [clean install](#b-clean-install) |
 | RL Walk: the policy was "trained for sku1/sku2" | you flashed the other robot's file: flash the one for your robot |
 
 ![Wrong: at 0x1000](images/flashing/5_done_wrong_0x1000.png)
@@ -153,7 +154,7 @@ python -m esptool --chip esp32s3 -p COM17 -b 460800 write_flash 0x0 MPX-Dog_SKU1
 Check that a download is complete with `certutil -hashfile <file> SHA256` (Windows) or
 `sha256sum <file>` (Linux, macOS):
 
-Each release on the [Releases](https://github.com/mangdangroboticsclub/minipupper_4_mcu/releases)
+Each release on the [Releases](https://github.com/mangdangroboticsclub/mini_pupper_4_mcu/releases)
 page lists the SHA-256 of its files.
 
 ---

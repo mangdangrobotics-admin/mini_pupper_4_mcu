@@ -145,7 +145,7 @@ void mpx_robot_set_attitude_speed(float dps);
  *
  * yaw -30 (left) .. +30 (right), pitch -20 (down) .. +20 (up); clamped. 0/0
  * glides back to the stand and ends the look. Send it repeatedly while the pad
- * is held -- this is GET /v1/robot/look, the mpv2 / minipupperesp look pad.
+ * is held -- this is POST /v1/robot/look, the mpv2 / minipupperesp look pad.
  */
 void mpx_robot_look(float yaw_deg, float pitch_deg);
 

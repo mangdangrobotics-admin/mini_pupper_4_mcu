@@ -441,6 +441,16 @@ endif  # APP_LUA_ENABLE
 
 # ── System monitor: CPU, RAM and task load ───────────────────────────
 
+config APP_STALL_PROBE
+    bool "Stall probe: log what freezes core 0 (diagnostics)"
+    default n
+    help
+        Logs every freeze of core 0 longer than 12 ms, and which task ran on
+        core 0 meanwhile, sampled from core 1 at 1 kHz (main/util/stall_probe.cc).
+        A freeze that core 1 shares (missing samples) is a flash operation.
+        For finding what delays the RL tick and the IMU; costs a top-priority
+        1 kHz task on core 1. Leave off in normal builds.
+
 config APP_SYSMON_ENABLE
     bool "System monitor (CPU, RAM and task load)"
     default n

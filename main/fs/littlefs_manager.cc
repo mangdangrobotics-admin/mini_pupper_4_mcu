@@ -66,10 +66,14 @@ bool write_file(const char *path, const void *data, std::size_t len)
 	}
 
 	const size_t written = fwrite(data, 1, len, f);
+	const int write_errno = errno;
 	fclose(f);
 
 	if (written != len) {
-		ESP_LOGE(TAG, "Short write to '%s': %zu/%zu bytes", full_path, written, len);
+		size_t total = 0, used = 0;
+		(void)esp_littlefs_info(PARTITION_LABEL, &total, &used);
+		ESP_LOGE(TAG, "Short write to '%s': %zu/%zu bytes (%s; storage %zu of %zu kB used)",
+				 full_path, written, len, std::strerror(write_errno), used / 1024, total / 1024);
 		return false;
 	}
 

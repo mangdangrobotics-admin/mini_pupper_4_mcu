@@ -6,6 +6,8 @@
 #include "network/http_voice.h"
 #include "network/marketplace_proxy.h"
 #include "network/preview_proxy.h"
+#include "network/telemetry.h"
+#include "network/www_assets.h"
 #include "network/wifi_ap.h"
 #include "network/wifi_sta.h"
 
@@ -224,6 +226,34 @@ static bool try_serve(httpd_req_t *req, const std::string &path,
     return send_file(req, path.c_str(), mime, is_gzipped) == ESP_OK;
 }
 
+/* ── The firmware's own copy, when storage has none ─────────────
+ * deploy_www_assets() copies the app into /fs/www at boot. When storage is
+ * full or damaged that copy fails, and every robot used to end up with a
+ * hotspot and nothing behind it. The same files are embedded in the
+ * firmware, so serve them from there instead. */
+static bool try_serve_embedded(httpd_req_t *req, const std::string &fs_path,
+                               const char *mime, bool gzip_ok)
+{
+    const std::size_t root_len = std::strlen(WWW_ROOT);
+    if (fs_path.compare(0, root_len, WWW_ROOT) != 0) return false;
+    const std::string rel = fs_path.substr(root_len);
+    const std::string order[2] = { gzip_ok ? rel + ".gz" : rel,
+                                   gzip_ok ? rel : rel + ".gz" };
+    for (const std::string &name : order) {
+        std::size_t len = 0;
+        const uint8_t *data = find_embedded_asset(name.c_str(), &len);
+        if (!data) continue;
+        const bool gz = name.size() > 3 && name.compare(name.size() - 3, 3, ".gz") == 0;
+        httpd_resp_set_type(req, mime);
+        if (gz) httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+        ESP_LOGW(TAG, "static %s from the firmware (no copy in storage)", name.c_str());
+        return httpd_resp_send(req, reinterpret_cast<const char *>(data),
+                               static_cast<ssize_t>(len)) == ESP_OK;
+    }
+    return false;
+}
+
 /* ── Static asset handler (with gzip support) ───────────────── */
 esp_err_t static_handler(httpd_req_t *req)
 {
@@ -252,11 +282,15 @@ esp_err_t static_handler(httpd_req_t *req)
         (!gzip && try_serve(req, fs_path + ".gz", mime.c_str(), true))) {
         return ESP_OK;
     }
+    if (try_serve_embedded(req, fs_path, mime.c_str(), gzip)) {
+        return ESP_OK;
+    }
 
     // Fallback: serve index.html for SPA routing
     const std::string fallback = std::string(WWW_ROOT) + "/index.html";
     if ((gzip && try_serve(req, fallback + ".gz", "text/html; charset=utf-8", true)) ||
-        try_serve(req, fallback, "text/html; charset=utf-8", false)) {
+        try_serve(req, fallback, "text/html; charset=utf-8", false) ||
+        try_serve_embedded(req, fallback, "text/html; charset=utf-8", gzip)) {
         return ESP_OK;
     }
 
@@ -270,38 +304,8 @@ esp_err_t static_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* ── WebSocket telemetry handler ────────────────────────────── */
-esp_err_t websocket_handler(httpd_req_t *req)
-{
-    if (req->method == HTTP_GET) {
-        ESP_LOGI(TAG, "WebSocket connection established");
-        return ESP_OK;
-    }
-
-    // Handle WebSocket frame
-    httpd_ws_frame_t ws_pkt{};
-    uint8_t buf[256] = {};
-
-    ws_pkt.payload = buf;
-    ws_pkt.len = sizeof(buf);
-
-    const esp_err_t ret = httpd_ws_recv_frame(req, &ws_pkt, sizeof(buf));
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "WebSocket recv error: %s", esp_err_to_name(ret));
-        return ret;
-    }
-
-    // Echo or handle the message
-    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
-        ESP_LOGD(TAG, "WS text: %.*s", (int)ws_pkt.len, (const char *)ws_pkt.payload);
-        // Echo back for now
-        httpd_ws_send_frame(req, &ws_pkt);
-    } else if (ws_pkt.type == HTTPD_WS_TYPE_CLOSE) {
-        ESP_LOGI(TAG, "WebSocket closed by client");
-    }
-
-    return ESP_OK;
-}
+/* The /v1/telemetry/stream WebSocket is network/telemetry.cc (read-only robot
+ * state; it used to echo what it received). */
 
 }  // anonymous namespace
 
@@ -1221,22 +1225,108 @@ static esp_err_t api_robot_moves(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* GET /v1/robot/look?yaw=-30..30&pitch=-20..20 — analog head look.
- *
- * GET with query parameters, not POST, because the app fires it from a
- * thumbstick at ~12 Hz and a GET is one packet with no body to read. */
+/* ── GET reads, POST moves ──────────────────────────────────────
+ * /v1/robot/look and /v1/robot/attitude used to move the robot on a GET (a
+ * plain GET of /v1/robot/attitude levelled the body). A GET must not have
+ * side effects: browsers, proxies and crawlers repeat and prefetch GETs. GET
+ * now reports the current target; moving takes POST. A GET that still
+ * carries motion parameters is refused with 405 and moves nothing. */
+static bool query_has_any(httpd_req_t *req, const char *const *keys)
+{
+    char query[96] = {};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) return false;
+    char val[16];
+    for (; *keys; ++keys) {
+        if (httpd_query_key_value(query, *keys, val, sizeof(val)) == ESP_OK) return true;
+    }
+    return false;
+}
+
+static esp_err_t send_use_post(httpd_req_t *req, const char *uri)
+{
+    char out[192];
+    std::snprintf(out, sizeof(out),
+                  R"({"ok":false,"error":"%s moves the robot only with POST; GET reads the current target"})",
+                  uri);
+    httpd_resp_set_status(req, "405 Method Not Allowed");
+    httpd_resp_set_hdr(req, "Allow", "GET, POST");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, -1);
+    return ESP_OK;
+}
+
+/* Motion parameters of a POST: in the query string (one packet, what the app
+ * sends ~12 Hz from a thumbstick) or in a small JSON body. A query key wins
+ * over the same key in the body; a malformed number clears *valid. */
+struct MotionArgs {
+    char query[96] = {};
+    char body[160] = {};
+    bool have_query = false;
+    bool too_long = false;
+
+    explicit MotionArgs(httpd_req_t *req)
+    {
+        have_query = httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK;
+        if (req->content_len >= sizeof(body)) {
+            too_long = true;
+        } else if (req->content_len > 0) {
+            const int got = httpd_req_recv(req, body, req->content_len);
+            body[got > 0 ? got : 0] = '\0';
+        }
+    }
+
+    void get(const char *name, float &out, bool *valid) const
+    {
+        if (have_query) {
+            char val[16], *end = nullptr;
+            if (httpd_query_key_value(query, name, val, sizeof(val)) == ESP_OK) {
+                out = std::strtof(val, &end);
+                if (end == val || *end != '\0' || !std::isfinite(out)) *valid = false;
+                return;
+            }
+        }
+        if (body[0]) {
+            out = json_get_float(body, name, out);
+            if (!std::isfinite(out)) *valid = false;
+        }
+    }
+};
+
+/* GET /v1/robot/look — read only:
+ *   {"ok":true,"active":true,"yaw":12.0,"pitch":-5.0} */
+static esp_err_t api_robot_look_get(httpd_req_t *req)
+{
+    static const char *const keys[] = {"yaw", "pitch", nullptr};
+    if (query_has_any(req, keys)) return send_use_post(req, "/v1/robot/look");
+    float yaw = 0.0f, pitch = 0.0f;
+    bool active = false;
+    robot::get_look(&yaw, &pitch, &active);
+    char out[128];
+    std::snprintf(out, sizeof(out), R"({"ok":true,"active":%s,"yaw":%.1f,"pitch":%.1f})",
+                  active ? "true" : "false", yaw, pitch);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, -1);
+    return ESP_OK;
+}
+
+/* POST /v1/robot/look?yaw=-30..30&pitch=-20..20 — analog head look
+ * (or the same keys in a JSON body). 0/0 glides back and ends the look. */
 static esp_err_t api_robot_look(httpd_req_t *req)
 {
     float yaw = 0.0f, pitch = 0.0f;
-    char query[96] = {};
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        char val[16];
-        if (httpd_query_key_value(query, "yaw", val, sizeof(val)) == ESP_OK) {
-            yaw = std::strtof(val, nullptr);
-        }
-        if (httpd_query_key_value(query, "pitch", val, sizeof(val)) == ESP_OK) {
-            pitch = std::strtof(val, nullptr);
-        }
+    bool valid = true;
+    const MotionArgs args(req);
+    if (args.too_long) {
+        httpd_resp_set_status(req, "413 Content Too Large");
+        httpd_resp_send(req, "body too long", -1);
+        return ESP_OK;
+    }
+    args.get("yaw", yaw, &valid);
+    args.get("pitch", pitch, &valid);
+    if (!valid) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "yaw and pitch must be finite numbers", -1);
+        return ESP_OK;
     }
     if (robot::master_active()) return send_pi_in_control(req);
     robot::look_input(yaw, pitch);
@@ -1245,27 +1335,43 @@ static esp_err_t api_robot_look(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* GET /v1/robot/attitude?roll=-25..25&pitch=-20..20&yaw=-30..30&speed_dps=60
- * Direct body-attitude hold. Omitted axes return to neutral; the PWA d-pad
- * uses roll alone so releasing either direction levels the body again.
- * speed_dps is the optional slew rate: 0 snaps, positive values glide. */
+/* GET /v1/robot/attitude — read only:
+ *   {"ok":true,"holding":true,"roll":15.0,"pitch":0.0,"yaw":0.0} */
+static esp_err_t api_robot_attitude_get(httpd_req_t *req)
+{
+    static const char *const keys[] = {"roll", "pitch", "yaw", "speed_dps", nullptr};
+    if (query_has_any(req, keys)) return send_use_post(req, "/v1/robot/attitude");
+    float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
+    bool holding = false;
+    robot::get_body_attitude(&roll, &pitch, &yaw, &holding);
+    char out[160];
+    std::snprintf(out, sizeof(out),
+                  R"({"ok":true,"holding":%s,"roll":%.1f,"pitch":%.1f,"yaw":%.1f})",
+                  holding ? "true" : "false", roll, pitch, yaw);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, -1);
+    return ESP_OK;
+}
+
+/* POST /v1/robot/attitude?roll=-25..25&pitch=-20..20&yaw=-30..30&speed_dps=60
+ * (or the same keys in a JSON body). Direct body-attitude hold. Omitted axes
+ * return to neutral; the PWA d-pad uses roll alone so releasing either
+ * direction levels the body again. speed_dps is the optional slew rate:
+ * 0 snaps, positive values glide. */
 static esp_err_t api_robot_attitude(httpd_req_t *req)
 {
     float roll = 0.0f, pitch = 0.0f, yaw = 0.0f, speed_dps = 0.0f;
-    char query[96] = {};
     bool valid = true;
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        auto parse_axis = [&](const char *name, float &axis) {
-            char val[16], *end = nullptr;
-            if (httpd_query_key_value(query, name, val, sizeof(val)) != ESP_OK) return;
-            axis = std::strtof(val, &end);
-            if (end == val || *end != '\0' || !std::isfinite(axis)) valid = false;
-        };
-        parse_axis("roll", roll);
-        parse_axis("pitch", pitch);
-        parse_axis("yaw", yaw);
-        parse_axis("speed_dps", speed_dps);
+    const MotionArgs args(req);
+    if (args.too_long) {
+        httpd_resp_set_status(req, "413 Content Too Large");
+        httpd_resp_send(req, "body too long", -1);
+        return ESP_OK;
     }
+    args.get("roll", roll, &valid);
+    args.get("pitch", pitch, &valid);
+    args.get("yaw", yaw, &valid);
+    args.get("speed_dps", speed_dps, &valid);
     if (!valid) {
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_send(req, "attitude axes and speed_dps must be finite numbers", -1);
@@ -3199,6 +3305,7 @@ static void socket_reaper_work(void *arg)
 static void close_http_session(httpd_handle_t hd, int sockfd)
 {
     pwa_release_fd(hd, sockfd);
+    telemetry::release_fd(sockfd);
     close(sockfd);
 }
 
@@ -3244,7 +3351,7 @@ bool start_http_server()
     // marketplace and the PWA catch-all). Keep twelve spare slots: each slot
     // is only a pointer, while one short silently drops the last routes.
     // See the note on register_uri() - this number is load-bearing.
-    config.max_uri_handlers = 120;   // +1: POST /v1/policy/upload (http_policy.cc)
+    config.max_uri_handlers = 125;   // +1: POST /v1/policy/upload (http_policy.cc); +2: POST /v1/robot/look and /attitude (GET now reads); +1: GET /v1/robot/telemetry
     // LWIP has CONFIG_LWIP_MAX_SOCKETS=20. HTTPD reserves 3 internal sockets,
     // so 12 sessions leave 5 for outbound cloud/proxy/DNS clients. The PWA can
     // hold two WebSockets while a browser opens about six HTTP connections;
@@ -3309,7 +3416,7 @@ bool start_http_server()
     httpd_uri_t ws_uri = {
         .uri       = "/v1/telemetry/stream",
         .method    = HTTP_GET,
-        .handler   = websocket_handler,
+        .handler   = telemetry::ws_handler,
         .user_ctx  = nullptr,
         .is_websocket = true,
         .handle_ws_control_frames = false,
@@ -3350,8 +3457,11 @@ bool start_http_server()
     register_api(s_server, "GET",  "/v1/robot/battery",        HTTP_GET,  api_robot_battery);
     // ── Ported from mpv2-claw (see .cursor/PORT_NOTES.md) ──
     register_api(s_server, "GET",  "/v1/robot/moves",          HTTP_GET,  api_robot_moves);
-    register_api(s_server, "GET",  "/v1/robot/look",           HTTP_GET,  api_robot_look);
-    register_api(s_server, "GET",  "/v1/robot/attitude",       HTTP_GET,  api_robot_attitude);
+    register_api(s_server, "GET",  "/v1/robot/look",           HTTP_GET,  api_robot_look_get);
+    register_api(s_server, "POST", "/v1/robot/look",           HTTP_POST, api_robot_look);
+    register_api(s_server, "GET",  "/v1/robot/attitude",       HTTP_GET,  api_robot_attitude_get);
+    register_api(s_server, "POST", "/v1/robot/attitude",       HTTP_POST, api_robot_attitude);
+    register_api(s_server, "GET",  "/v1/robot/telemetry",      HTTP_GET,  telemetry::snapshot_handler);
     register_api(s_server, "GET",  "/v1/robot/power",          HTTP_GET,  api_robot_power_get);
     register_api(s_server, "POST", "/v1/robot/power",          HTTP_POST, api_robot_power_post);
     register_api(s_server, "GET",  "/v1/agent/permissions",    HTTP_GET,  api_agent_permissions_get);

@@ -32,7 +32,7 @@ app it serves, Move skills in a WebAssembly sandbox, and reinforcement-learning 
 ## Quick start: flash a ready-made image
 
 No toolchain needed. Download the `.bin` for your robot from the
-[Releases](https://github.com/mangdangroboticsclub/minipupper_4_mcu/releases) page:
+[Releases](https://github.com/mangdangroboticsclub/mini_pupper_4_mcu/releases) page:
 
 | Your robot | New robot, or a clean start | Update a robot that is already set up |
 |---|---|---|
@@ -62,8 +62,8 @@ cable.
 From an ESP-IDF terminal:
 
 ```bash
-git clone https://github.com/mangdangroboticsclub/minipupper_4_mcu.git
-cd minipupper_4_mcu
+git clone https://github.com/mangdangroboticsclub/mini_pupper_4_mcu.git
+cd mini_pupper_4_mcu
 cd pwa-claw && npm ci && cd ..          # phone app dependencies, once
 idf.py build                            # target esp32s3 comes from sdkconfig.defaults
 idf.py -p COM5 flash monitor            # your port; exit the monitor with Ctrl+]
@@ -165,6 +165,20 @@ ROBOT_HOST=192.168.1.50 npm run dev      # PowerShell: $env:ROBOT_HOST="192.168.
 npm test
 ```
 
+**Reading the robot's state (read-only).** Nothing here moves the robot:
+
+| Endpoint | Returns |
+|---|---|
+| `ws://<robot>/v1/telemetry/stream` | a JSON frame 10 times a second: IMU (accelerometer in g, gyro in deg/s), the 12 measured joint angles, body attitude, power state, battery. Send `{"rate_hz":N}` for 1 to 50 Hz, or 0 to pause. |
+| `GET /v1/robot/telemetry` | the same JSON, once |
+| `GET /v1/robot/attitude`, `GET /v1/robot/look` | the current target. Moving takes **POST** with the same parameters (`?roll=..&pitch=..&yaw=..&speed_dps=..`, or a JSON body); a GET with parameters answers `405` and moves nothing. |
+
+```bash
+curl http://<robot>/v1/robot/telemetry
+curl -X POST "http://<robot>/v1/robot/attitude?roll=10&speed_dps=60"   # lean right
+curl -X POST "http://<robot>/v1/robot/attitude"                        # level again
+```
+
 **Tests.** `idf.py host-test` runs the firmware's host tests (no board needed), and
 `npm test` in `pwa-claw/` the app's. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))
 runs both and builds the firmware with ESP-IDF v5.5.4.
@@ -193,7 +207,9 @@ CLI from [mini_pupper_4_sdk](https://github.com/mangdangroboticsclub/mini_pupper
 | `Failed to connect` when flashing | close any serial monitor; try another USB cable (some only charge); or hold **BOOT**, press **RESET**, release **BOOT** |
 | `npm` not found during `idf.py build` | install Node.js, or build with `-DMPX_BUILD_PWA=OFF` to keep the app already in `pwa-claw/www/` |
 | App changes do not appear on the robot | the app is embedded at build time: rebuild and flash; reload the page on the phone |
-| Robot not on your Wi-Fi | join its hotspot `MPX-Dog 01-XXXXXX` and open <http://192.168.2.1/> |
+| Robot not on your Wi-Fi | join its hotspot and open <http://192.168.2.1/> |
+| The hotspot asks for a password nobody knows | hold the **WAKE button (SW3)** while switching the robot on, for 3 s: the hotspot goes back to its open default (calibration, Wi-Fi and skills stay) |
+| Boot log: `Short write to '/fs/...'` / `PWA asset deployment failed` | storage full or damaged: the app is still served from the firmware. The log line says which (`No space left on device` or another error); a [clean install](docs/FLASHING.md#b-clean-install) empties storage |
 | RL Walk: "trained for sku1, this robot is sku2" | flash the build for your robot model ([SKU1 and SKU2 builds](#sku1-and-sku2-builds)) |
 | Chat: "the AI server refused the key" right after joining Wi-Fi | the robot is still activating: try again in a few seconds |
 

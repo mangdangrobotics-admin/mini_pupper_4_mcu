@@ -13,7 +13,10 @@
  *   45 x history) and n_fixtures actions;
  *   a CLIMB policy (MPXP_FLAG_CLIMB) then its reference block:
  *   uint32 n_ref, uint32 0, float32 res_units[12], float32 ref_units[n_ref][12];
- *   a policy with mini_pupper_4_recovery's decoder (MPXP_FLAG_DECODER) then its DEC1 block (mpxp_dec_t).
+ *   a policy with mini_pupper_4_recovery's decoder (MPXP_FLAG_DECODER) then its DEC1 block (mpxp_dec_t);
+ *   a version 2 file then, last, its SKL1 block (mpxp_skill_t): what the skill is and how it runs, its
+ *   inputs as a list of blocks (docs/RL_SKILL_CONTRACT.md). A version 1 file has no SKL1 block: the
+ *   firmware builds the same description from its flags (pol_program_v1), so both run one code path.
  */
 #pragma once
 
@@ -53,10 +56,86 @@ extern "C" {
 #define MPXP_DEC_VERSION  1
 #define POL_ENV_MAX       128           /* hip-envelope points per leg */
 
+#define MPXP_VERSION_SKILL 2            /* a file with the SKL1 block (mpxp_skill_t) */
+#define MPXP_SKL_MAGIC    0x314C4B53u   /* "SKL1" */
+#define MPXP_SKL_VERSION  1
+
 #define POL_OBS  45
 #define POL_HIST_MAX 16   /* the longest observation history a file may ask for */
 #define POL_ACT  12
 #define POL_N    12   /* servos, id 1..12 at index 0..11 */
+#define POL_OBS_MAX 64    /* floats in one observation (a version 2 file's inputs) */
+#define POL_IN_MAX  768   /* the network's whole input: the observation x its history (today's largest: 45 x 16) */
+#define POL_PROG_MAX 16   /* input blocks in one observation */
+
+/* ── the skill contract (version 2) ──────────────────────────────────────
+ * The input blocks an observation is made of, in the file's order (mpxp_skill_t.inputs). Sizes in floats. */
+enum {
+    POL_IN_GYRO = 1,      /* 3: body angular velocity, rad/s, the gyro bias removed */
+    POL_IN_GRAVITY,       /* 3: gravity direction, body frame ((0, 0, -1) upright) */
+    POL_IN_COMMAND,       /* 3: (vx, vy, wz) after the command source (a forward-only skill: vx, 0, 0) */
+    POL_IN_PHASE,         /* 3: phi, sin 2 pi phi, cos 2 pi phi; phi 0 -> 1 over the motion, then held at 1 */
+    POL_IN_CLOCK,         /* 2: sin 2 pi f t, cos 2 pi f t; f = param (Hz), t from the start of the policy */
+    POL_IN_JOINT_POS,     /* 12: joint angles about the policy's stand, rad */
+    POL_IN_JOINT_VEL,     /* 12: joint speeds, rad/s (the velocity filter) */
+    POL_IN_PREV_ACTION,   /* 12: the previous applied target, action units */
+    POL_IN_HEADING_ERR,   /* 1: the heading loop's error clipped to +-POL_HEADING_OBS_CLIP rad, over it (+ = turn left);
+                             0 while a turn is commanded */
+    POL_IN_ZERO,          /* param floats of 0 (1 .. 48): an input the robot does not have, so the layout lines up */
+    POL_IN_COUNT
+};
+#define POL_HEADING_OBS_CLIP 0.8   /* mini_pupper_4_rl policy.HEADING_CLIP */
+
+enum { POL_MODE_CONTINUOUS = 0, POL_MODE_ONESHOT = 1, POL_MODE_AFTER_FALL = 2 };
+enum { POL_CMD_NONE = 0, POL_CMD_VELOCITY = 1, POL_CMD_HEADING = 2 };
+enum { POL_UI_STICK = 0, POL_UI_FORWARD = 1, POL_UI_START_STOP = 2 };
+#define POL_UI_FLAG_STAND 1u   /* ui_flags: lift the robot onto a stand for its first run */
+
+/* The firmware's hard limits for a version 2 file: its own may be stricter, never looser (pol_parse refuses it).
+ * The dead-man, the IMU check, the servo temperature (menuconfig APP_POLICY_TEMP_STOP_C), the joint band and bounds,
+ * the board checks and Stop are the firmware's and always on. */
+#define POL_HARD_STEP_LIMIT_DEG 30.0f   /* a target moves at most this per step */
+#define POL_HARD_TILT_LIMIT_DEG 75.0f   /* the tilt stop (a get-up has none: it starts lying down) */
+#define POL_HARD_TILT_GRACE_S    0.6f   /* a one-shot may be over the tilt stop this long (a flip's or a jump's flight) */
+#define POL_HARD_CAP_MA       2000.0f   /* the servos' current cap (every shipped policy's) */
+#define POL_HARD_ONESHOT_S      10.0f   /* a one-shot motion's length */
+#define POL_HARD_SETTLE_S        5.0f   /* ... and the time it holds its end */
+#define POL_HARD_HOLD_IN_S      10.0f   /* the stand held before it */
+#define POL_HARD_RUN_S        3600.0f   /* a continuous skill's own run limit */
+
+typedef struct {
+    uint32_t id;       /* POL_IN_* */
+    float    param;    /* CLOCK: f (Hz); ZERO: the number of floats; else 0 */
+} mpxp_input_t;
+
+/* The SKL1 block, little-endian, every field 4 bytes (85 words), last in a version 2 file. */
+typedef struct {
+    uint32_t magic, version, words;   /* words: 85 */
+    char     title[32];               /* what the app shows (UTF-8, NUL-terminated) */
+    char     summary[96];
+    uint32_t mode;                    /* POL_MODE_*: CONTINUOUS (a walk), ONESHOT (a motion once: a jump, a trick),
+                                         AFTER_FALL (a get-up: from where the robot lies to the stand) */
+    uint32_t command;                 /* POL_CMD_*: where the COMMAND block comes from */
+    uint32_t controls;                /* POL_UI_*: what the app's sheet shows */
+    uint32_t ui_flags;                /* POL_UI_FLAG_* */
+    float    length_s;                /* ONESHOT: the motion's length, phi 0 -> 1; AFTER_FALL: its phase length, for show */
+    float    settle_s;                /* ONESHOT: after the motion, phi held at 1 this long, then back to the stand */
+    float    hold_in_s;               /* ONESHOT: the stand held before the motion */
+    float    max_s;                   /* CONTINUOUS: the longest run (0: until Stop) */
+    float    tilt_grace_s;            /* ONESHOT: the tilt may be over the stop this long */
+    uint32_t n_inputs;
+    mpxp_input_t inputs[POL_PROG_MAX];
+    uint32_t reserved[8];
+} mpxp_skill_t;
+
+/* One observation's layout: the file's SKL1 inputs, or a version 1 file's (pol_program_v1). */
+typedef struct {
+    int      n;
+    uint8_t  id[POL_PROG_MAX];
+    uint8_t  size[POL_PROG_MAX];
+    float    param[POL_PROG_MAX];
+    int      frame;                   /* floats in one observation */
+} pol_prog_t;
 
 typedef struct {
     uint32_t magic, version, total_size, crc32;
@@ -130,10 +209,43 @@ typedef struct {
     const mpxp_dec_t *dec;
     const float *env_abd[4], *env_lo[4], *env_hi[4];
     double       blo[POL_N], bhi[POL_N];   /* the bounds in use (model): the file's, or pol_bounds_calibrate()'s */
+    /* A version 2 file's SKL1 block (NULL: version 1), and the observation's layout either way */
+    const mpxp_skill_t *skill;
+    pol_prog_t   prog;
 } pol_net_t;
 
-/** Check and index a file. Returns NULL, or a reason it was refused. */
+/** Check and index a file (version 1, or 2 with its SKL1 block and the hard limits). Returns NULL, or a reason it
+ *  was refused. Fills out->prog either way. */
 const char *pol_parse(const void *data, size_t len, pol_net_t *out);
+
+/** A version 1 file's observation as input blocks: GYRO, GRAVITY, then COMMAND (a walk), PHASE (a get-up with a phase
+ *  clock: the decoder block's, or MPXP_FLAG_GETUP_PHASE with its length; a climb) or ZERO 3 (a get-up without one),
+ *  then JOINT_POS, JOINT_VEL, PREV_ACTION: what pol_observe() has always written. */
+void pol_program_v1(const mpxp_header_t *h, bool has_dec, pol_prog_t *p);
+
+/** The skill a file describes (its SKL1 block, or for a version 1 file the same fields from its flags): mode,
+ *  command, controls. Title and summary come only from a version 2 file. */
+void pol_skill_kind(const pol_net_t *net, uint32_t *mode, uint32_t *command, uint32_t *controls);
+
+/** An input block's name ("gyro", "gravity", "command", ...; "?" for an unknown id). */
+const char *pol_input_name(uint32_t id);
+
+/** The values the input blocks read, one step's worth. */
+typedef struct {
+    double gyro[3];        /* body frame, rad/s, bias removed */
+    double gravity[3];
+    double cmd[3];         /* the command after its source (loops, clamps) */
+    double phase[3];       /* phi, sin 2 pi phi, cos 2 pi phi */
+    double t_s;            /* time since the policy began driving (CLOCK) */
+    double heading_err;    /* rad, + = turn left to correct (0 without the loop) */
+    const double *pos;     /* POL_N: about the policy's stand */
+    const double *vel;     /* POL_N */
+    const double *prev_action;   /* POL_ACT */
+} pol_obs_src_t;
+
+/** One observation from its blocks (prog->frame floats into obs). For a version 1 program it is bit for bit what
+ *  pol_observe() writes. */
+void pol_observe_prog(const pol_prog_t *prog, const pol_obs_src_t *src, float *obs);
 
 uint32_t pol_crc32(const uint8_t *p, size_t n);
 
@@ -286,9 +398,10 @@ void pol_observe(const double gyro_body[3], const double gravity_body[3], const 
 
 /* ── the observation history (contract.py HistoryStacker) ─────────────────
  * Each term's frames oldest to newest, the terms (ang_vel 3, gravity 3, command 3, pos 12, vel 12,
- * prev_action 12) concatenated in that order; the first observation after a reset fills every slot. */
+ * prev_action 12; a version 2 file: its input blocks) concatenated in that order; the first observation after a
+ * reset fills every slot. */
 typedef struct {
-    float frames[POL_HIST_MAX][POL_OBS];   /* frames[0] the oldest */
+    float buf[POL_IN_MAX];   /* length frames, the oldest first, each `frame` floats */
     int   length;
     bool  primed;
 } pol_hist_t;
@@ -296,6 +409,8 @@ typedef struct {
 void pol_hist_reset(pol_hist_t *s, int length);
 /** Push this step's observation and write the stacked input (length x 45 floats) to `out`. */
 void pol_hist_stack(pol_hist_t *s, const float obs[POL_OBS], float *out);
+/** The same for any program: length x prog->frame floats, per input block. */
+void pol_hist_stack_prog(pol_hist_t *s, const pol_prog_t *prog, const float *obs, float *out);
 
 /* ── the heading loop (runner.HeadingLoop, heading.pi_step) ───────────── */
 #define POL_HEADING_KP    2.0

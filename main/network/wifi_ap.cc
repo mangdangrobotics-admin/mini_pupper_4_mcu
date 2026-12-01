@@ -12,9 +12,12 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 #include "lwip/ip4_addr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "driver/gpio.h"
+#include "robot/board_config.h"
 
 static const char *TAG = "wifi_ap";
 
@@ -22,6 +25,50 @@ static const char *TAG = "wifi_ap";
 static constexpr const char *NVS_NS      = "wifi_ap";
 static constexpr const char *NVS_KEY_SSID = "ssid";
 static constexpr const char *NVS_KEY_PASS = "password";
+
+/* ── Hotspot reset: hold SW3 (IO21_WAKE) while switching on ─────
+ * A custom hotspot password that nobody remembers locks every phone out, and
+ * the only way back was erasing the whole chip, calibration included. Holding
+ * the WAKE button for 3 s at power-on forgets the custom hotspot name and
+ * password only: calibration, Wi-Fi, settings and skills stay. A button that
+ * is not pressed costs 10 ms of boot. */
+static constexpr int HOTSPOT_RESET_HOLD_MS = 3000;
+
+static bool wake_button_held_at_boot()
+{
+    const gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << WAKE_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&cfg) != ESP_OK) return false;
+    vTaskDelay(pdMS_TO_TICKS(10));                       /* let the pull-up settle */
+    if (gpio_get_level(WAKE_BUTTON_GPIO) != 0) return false;   /* active low */
+
+    ESP_LOGW(TAG, "WAKE button held: keep holding %d s to reset the hotspot",
+             HOTSPOT_RESET_HOLD_MS / 1000);
+    for (int t = 0; t < HOTSPOT_RESET_HOLD_MS; t += 100) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (gpio_get_level(WAKE_BUTTON_GPIO) != 0) {
+            ESP_LOGI(TAG, "WAKE button released early: hotspot unchanged");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void forget_ap_config()
+{
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) return;
+    const esp_err_t err = nvs_erase_all(nvs);
+    if (err == ESP_OK) (void)nvs_commit(nvs);
+    nvs_close(nvs);
+    ESP_LOGW(TAG, "Hotspot reset: custom name and password forgotten (%s)",
+             esp_err_to_name(err));
+}
 
 /* ── Helpers in the network namespace ──────────────────────── */
 namespace network {
@@ -202,6 +249,9 @@ bool init_wifi_ap()
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
 
     // ── Load custom config from NVS, fall back to compile-time defaults ──
+    if (wake_button_held_at_boot()) {
+        forget_ap_config();
+    }
     {
         std::string nvs_ssid, nvs_password;
         if (wifi_ap_load_config(nvs_ssid, nvs_password) && !nvs_ssid.empty()) {

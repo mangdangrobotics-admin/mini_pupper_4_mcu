@@ -420,8 +420,15 @@ bool imu_init() {
     }
 
     /* Core 0: the gait task owns core 1 and a 20 Hz sensor poll has no
-     * business competing with it for cycles. */
-    if (xTaskCreatePinnedToCore(imu_task, "imu", 4096, nullptr, 4, &s_task, 0)
+     * business competing with it for cycles.
+     *
+     * Priority 10, above the app-level tasks on core 0 (HTTP server 6, chat 8,
+     * Pi link 9): an RL walk stops when the newest sample is older than 30 ms
+     * ("IMU sample invalid"), and at priority 4 any of those holding core 0
+     * for 30 ms starved this poll. Its work is one short I2C read per wake,
+     * so running it first costs the others next to nothing. Still below
+     * lwIP (18), esp_timer (22) and Wi-Fi (23). */
+    if (xTaskCreatePinnedToCore(imu_task, "imu", 4096, nullptr, 10, &s_task, 0)
         != pdPASS) {
         ESP_LOGE(TAG, "imu task create failed");
         return false;

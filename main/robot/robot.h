@@ -385,6 +385,12 @@ bool gait_is_continuous(GaitCmd cmd);
 void look_input(float yaw_deg, float pitch_deg);
 
 /**
+ * @brief The look-pad target in degrees, read only.
+ * @param active  true while the look pad holds the head (GaitCmd::LookPad)
+ */
+void get_look(float *yaw_deg, float *pitch_deg, bool *active);
+
+/**
  * @brief Hip test (minipupperesp /hiptest): each hip alone, +deg then -deg.
  *        deg is clamped to 3..20.
  */
@@ -434,6 +440,12 @@ void joy_input_for(float f, float s, float t, uint32_t duration_ms);
  * the held pose; sending any gait command exits the pose normally.
  */
 void set_body_attitude(float roll_deg, float pitch_deg, float yaw_deg);
+
+/**
+ * @brief The held body-attitude target in degrees, read only.
+ * @param holding  true while the robot holds it (GaitCmd::BodyAttitude)
+ */
+void get_body_attitude(float *roll_deg, float *pitch_deg, float *yaw_deg, bool *holding);
 
 /**
  * @brief Set the body-attitude slew speed in degrees/second.

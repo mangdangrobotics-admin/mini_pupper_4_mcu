@@ -89,6 +89,17 @@ static constexpr int NUM_ASSETS = sizeof(ASSETS) / sizeof(ASSETS[0]);
 
 /* ── Public API ─────────────────────────────────────────────── */
 
+const uint8_t *network::find_embedded_asset(const char *name, std::size_t *len)
+{
+    for (int i = 0; i < NUM_ASSETS; i++) {
+        if (ASSETS[i].size() > 0 && std::strcmp(ASSETS[i].name, name) == 0) {
+            if (len) *len = ASSETS[i].size();
+            return ASSETS[i].start;
+        }
+    }
+    return nullptr;
+}
+
 bool network::deploy_www_assets()
 {
     // Re-deploy assets every boot to pick up firmware-embedded updates.
@@ -124,6 +135,15 @@ bool network::deploy_www_assets()
             ESP_LOGD(TAG, "  Deployed %s (%zu bytes)", a.name, sz);
         } else {
             ESP_LOGE(TAG, "  Failed to deploy %s", a.name);
+            // The failed file is left behind truncated, and the files after it
+            // may be an older firmware's. Either would be served before the
+            // firmware's own copy (http_server: storage first), so remove them:
+            // the app then comes from the firmware, whole and current.
+            for (int j = i; j < NUM_ASSETS; j++) {
+                char stale[64];
+                std::snprintf(stale, sizeof(stale), "%s/www%s", MOUNT_POINT, ASSETS[j].name);
+                std::remove(stale);
+            }
             return false;
         }
     }

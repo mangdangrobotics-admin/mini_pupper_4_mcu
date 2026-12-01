@@ -15,6 +15,11 @@
  * The policy is a .mpxp file (tools/policy/export_mpxp.py) built into the
  * firmware (rl/policies/default.mpxp). The app drives it through /v1/policy
  * (network/http_policy.cc, the RL Walk page). Ported from mpv2-uros.
+ *
+ * Any skill, not only walks (docs/RL_SKILL_CONTRACT.md): a version 2 file
+ * says what its inputs are and how it runs (continuous, one-shot, after a
+ * fall), and the runner follows it, so a new skill made from the existing
+ * input blocks needs no firmware change. Version 1 files run as before.
  */
 #pragma once
 
@@ -82,6 +87,22 @@ typedef struct {
     float    weights_mean_deg;  /* ... and the mean */
     /* Internal RAM (Wi-Fi, the tasks, DMA): now, the lowest since boot, the largest block. */
     uint32_t ram_free, ram_min_free, ram_largest;
+    /* The selected skill (the walk slot), as its file describes it: a version 2 file's skill block, a version 1
+     * file's from its flags. Kept after the run releases the network, so the app knows what to show. */
+    bool     skill_known;       /* false until a policy has been loaded or looked at */
+    uint8_t  skill_version;     /* the file's format, 1 or 2 */
+    uint8_t  skill_mode;        /* 0 continuous, 1 one-shot, 2 after a fall (policy_core.h POL_MODE_*) */
+    uint8_t  skill_command;     /* 0 none, 1 velocity, 2 velocity with the heading held (POL_CMD_*) */
+    uint8_t  skill_controls;    /* 0 stick, 1 forward only, 2 Start/Stop only (POL_UI_*) */
+    bool     skill_on_stand;    /* the first run on a stand */
+    char     skill_title[32];   /* "" for a version 1 file */
+    char     skill_summary[96];
+    float    skill_length_s;    /* a one-shot's motion; a get-up's phase */
+    float    skill_settle_s;    /* a one-shot's settle after it */
+    float    skill_max_s;       /* a continuous skill's own longest run (0: until Stop) */
+    char     skill_inputs[120]; /* its input blocks, "gyro,gravity,command,..." */
+    float    skill_phase;       /* a one-shot run's phase now (or where it ended), 0..1 */
+    bool     getup_custom;      /* the get-up is an uploaded one (MPX_POLICY_CUSTOM_GETUP_FILE) */
 } mpx_policy_status_t;
 
 /** Load the built-in policy and start the policy task (core 1), lazily.
@@ -252,6 +273,23 @@ int mpx_policy_builtin_count(void);
 #define MPX_POLICY_CUSTOM_MAX  (2u * 1024u * 1024u)
 const char *mpx_policy_builtin_id(int i);
 const char *mpx_policy_builtin_current(void);
+/* The uploaded walk (MPX_POLICY_CUSTOM_FILE) was written or removed: look it up again. */
+void mpx_policy_custom_changed(void);
+
+/**
+ * An uploaded get-up (a file whose skill runs after a fall: version 2 mode after_fall, or a version 1 get-up):
+ * POST /v1/policy/upload saves it as MPX_POLICY_CUSTOM_GETUP_FILE instead, and it replaces the built-in get-up
+ * for the Get up button, "never stays down", Balance + get up and "always gets back up". Removing the file
+ * (mpx_policy_forget_getup) brings the built-in one back.
+ */
+#define MPX_POLICY_CUSTOM_GETUP_FILE "/fs/rl_getup.mpxp"
+/** Whether a policy file's first bytes (its header) describe a get-up. */
+bool mpx_policy_file_is_getup(const void *head, size_t len);
+/** Load the get-up again (the uploaded one if there is one, else the built-in): idle only. On a refusal of the
+ *  uploaded file the reason is in `why`, the file is removed and the built-in one stays. */
+esp_err_t mpx_policy_reload_getup(char *why, int why_len);
+/** Remove the uploaded get-up: the built-in one from now on. Idle only. */
+esp_err_t mpx_policy_forget_getup(char *why, int why_len);
 esp_err_t mpx_policy_select(const char *id, char *why, int why_len);
 void mpx_policy_bench_get(mpx_policy_bench_t *out);
 

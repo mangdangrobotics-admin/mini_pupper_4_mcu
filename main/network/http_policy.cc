@@ -194,8 +194,16 @@ esp_err_t send_json(httpd_req_t *req, const char *status, cJSON *o)
     return err;
 }
 
+#if CONFIG_APP_STALL_PROBE
+/* Diagnostic (APP_STALL_PROBE): where a status reply spends its time, from the request's arrival. */
+int64_t s_req_t0 = 0;
+#endif
+
 esp_err_t status_reply(httpd_req_t *req, const char *status, const char *error)
 {
+#if CONFIG_APP_STALL_PROBE
+    const int64_t t0 = esp_timer_get_time();
+#endif
     cJSON *o = cJSON_CreateObject();
     if (!o) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
@@ -203,6 +211,9 @@ esp_err_t status_reply(httpd_req_t *req, const char *status, const char *error)
     mpx_policy_status_t st;
     float m[3] = { 0, 0, 0 };
     mpx_policy_get_status(&st);
+#if CONFIG_APP_STALL_PROBE
+    const int64_t t_st = esp_timer_get_time();
+#endif
     const bool loaded = mpx_policy_cmd_max(m);
     cJSON_AddBoolToObject(o, "available", true);
     cJSON_AddBoolToObject(o, "ok", error == nullptr);
@@ -264,7 +275,112 @@ esp_err_t status_reply(httpd_req_t *req, const char *status, const char *error)
     cJSON_AddBoolToObject(o, "offline", s_offline);
     cJSON_AddBoolToObject(o, "last_offline", s_last_offline);
     cJSON_AddNumberToObject(o, "offline_max_s", OFFLINE_MAX_S);
+    cJSON_AddBoolToObject(o, "getup_custom", st.getup_custom);
+    /* The selected skill (docs/RL_SKILL_CONTRACT.md): what the app's sheet shows and `mpx rl run` accepts. */
+    if (st.skill_known) {
+        static const char *const MODES[] = { "continuous", "oneshot", "after_fall" };
+        static const char *const CMDS[] = { "none", "velocity", "heading" };
+        static const char *const UIS[] = { "stick", "forward", "start_stop" };
+        cJSON *sk = cJSON_AddObjectToObject(o, "skill");
+        if (sk) {
+            cJSON_AddNumberToObject(sk, "version", st.skill_version);
+            cJSON_AddStringToObject(sk, "title", st.skill_title);
+            cJSON_AddStringToObject(sk, "summary", st.skill_summary);
+            cJSON_AddStringToObject(sk, "mode", st.skill_mode < 3 ? MODES[st.skill_mode] : "?");
+            cJSON_AddStringToObject(sk, "command", st.skill_command < 3 ? CMDS[st.skill_command] : "?");
+            cJSON_AddStringToObject(sk, "controls", st.skill_controls < 3 ? UIS[st.skill_controls] : "?");
+            cJSON_AddBoolToObject(sk, "on_stand", st.skill_on_stand);
+            cJSON_AddNumberToObject(sk, "length_s", st.skill_length_s);
+            cJSON_AddNumberToObject(sk, "settle_s", st.skill_settle_s);
+            cJSON_AddNumberToObject(sk, "max_s", st.skill_max_s);
+            cJSON_AddNumberToObject(sk, "phase", st.skill_phase);
+            cJSON *ins = cJSON_AddArrayToObject(sk, "inputs");
+            for (const char *a = st.skill_inputs; ins && *a;) {
+                const char *b = strchr(a, ',');
+                const size_t n = b ? static_cast<size_t>(b - a) : strlen(a);
+                char name[24];
+                snprintf(name, sizeof(name), "%.*s", static_cast<int>(n < sizeof(name) ? n : sizeof(name) - 1), a);
+                cJSON_AddItemToArray(ins, cJSON_CreateString(name));
+                a += n + (b ? 1 : 0);
+            }
+        }
+    } else {
+        cJSON_AddNullToObject(o, "skill");
+    }
+#if CONFIG_APP_STALL_PROBE
+    const int64_t t_built = esp_timer_get_time();
+    char *text = cJSON_PrintUnformatted(o);
+    const int64_t t_print = esp_timer_get_time();
+    cJSON_Delete(o);
+    const int64_t t_del = esp_timer_get_time();
+    if (!text) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+    const size_t n_text = strlen(text);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const esp_err_t err = httpd_resp_sendstr(req, text);
+    cJSON_free(text);
+    const int64_t t_sent = esp_timer_get_time();
+    const int64_t before = s_req_t0 > 0 && s_req_t0 <= t0 ? t0 - s_req_t0 : 0;
+    s_req_t0 = 0;
+    if (t_sent - t0 + before > 3000) {
+        ESP_LOGW(TAG, "status reply %.1f ms: request %.1f, status %.1f, json %.1f, print %.1f (%u B), free %.1f, send %.1f",
+                 (t_sent - t0 + before) / 1000.0, before / 1000.0, (t_st - t0) / 1000.0, (t_built - t_st) / 1000.0,
+                 (t_print - t_built) / 1000.0, static_cast<unsigned>(n_text), (t_del - t_print) / 1000.0,
+                 (t_sent - t_del) / 1000.0);
+    }
+    return err;
+#else
     return send_json(req, status, o);
+#endif
+}
+
+/* `in` as the inside of a JSON string (quotes, backslashes and control characters escaped), cut to fit. */
+void json_str(char *out, size_t len, const char *in)
+{
+    size_t o = 0;
+    for (const unsigned char *c = reinterpret_cast<const unsigned char *>(in); *c && o + 7 < len; ++c) {
+        if (*c == '"' || *c == '\\') { out[o++] = '\\'; out[o++] = static_cast<char>(*c); }
+        else if (*c < 0x20) o += static_cast<size_t>(snprintf(out + o, len - o, "\\u%04x", *c));
+        else out[o++] = static_cast<char>(*c);
+    }
+    out[o] = '\0';
+}
+
+/* The reply to the run's keepalives ("cmd", "keepalive": 3 a second from the app and `mpx rl run`): only what changes
+ * during a run, written into one buffer, with "live": true; clients merge it into the full status (GET /v1/policy).
+ * The full status (status_reply: ~80 cJSON nodes, 1.4 KB) took ~6 ms on core 0 per reply, during which the RL tick
+ * came up to 5 ms late (found with APP_STALL_PROBE); this one is a few hundred bytes and no allocation. */
+esp_err_t live_reply(httpd_req_t *req)
+{
+    mpx_policy_status_t st;
+    mpx_policy_get_status(&st);
+    float m[3] = { 0, 0, 0 };
+    const bool loaded = mpx_policy_cmd_max(m);
+    char name[64], stop[96], tilt[16], temp[16];
+    json_str(name, sizeof(name), st.name);
+    json_str(stop, sizeof(stop), st.last_stop);
+    const bool on = st.state != MPX_POLICY_IDLE;
+    if (on && std::isfinite(st.tilt_deg)) snprintf(tilt, sizeof(tilt), "%.1f", static_cast<double>(st.tilt_deg));
+    else snprintf(tilt, sizeof(tilt), "null");
+    if (on && std::isfinite(st.temp_max_c)) snprintf(temp, sizeof(temp), "%.1f", static_cast<double>(st.temp_max_c));
+    else snprintf(temp, sizeof(temp), "null");
+    char buf[640];
+    const int n = snprintf(buf, sizeof(buf),
+        "{\"ok\":true,\"live\":true,\"state\":\"%s\",\"phase\":\"%s\",\"active\":%s,\"loaded\":%s,\"name\":\"%s\","
+        "\"cmd\":[%.3f,%.3f,%.3f],\"steps\":%lu,\"late_steps\":%lu,\"tilt_deg\":%s,\"temp_max_c\":%s,"
+        "\"getups\":%lu,\"getups_ok\":%lu,\"climb_phase\":%.3f,\"skill_phase\":%.3f,\"keep_up\":%s,\"stairs\":%s,"
+        "\"dry\":%s,\"log_saving\":%s,\"last_stop\":\"%s\"}",
+        mpx_policy_state_name(st.state), phase_name(st.state), on ? "true" : "false", loaded ? "true" : "false", name,
+        static_cast<double>(st.cmd[0]), static_cast<double>(st.cmd[1]), static_cast<double>(st.cmd[2]),
+        static_cast<unsigned long>(st.steps), static_cast<unsigned long>(st.late_steps), tilt, temp,
+        static_cast<unsigned long>(st.getups), static_cast<unsigned long>(st.getups_ok),
+        static_cast<double>(st.climb_phase), static_cast<double>(st.skill_phase), st.keep_up ? "true" : "false",
+        st.stairs ? "true" : "false", st.dry ? "true" : "false", mpx_policy_log_saving() ? "true" : "false", stop);
+    if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return status_reply(req, "200 OK", nullptr);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, buf, n);
 }
 
 /* The whole body, NUL-terminated, malloc'd; nullptr if empty or too big. */
@@ -424,6 +540,9 @@ esp_err_t policy_bench_handler(httpd_req_t *req)
 
 esp_err_t policy_post_handler(httpd_req_t *req)
 {
+#if CONFIG_APP_STALL_PROBE
+    s_req_t0 = esp_timer_get_time();
+#endif
     char *raw = read_body(req, 1024);
     cJSON *body = raw ? cJSON_Parse(raw) : nullptr;
     free(raw);
@@ -569,11 +688,11 @@ esp_err_t policy_post_handler(httpd_req_t *req)
     if (strcmp(action, "cmd") == 0) {
         mpx_policy_keepalive();
         if (mpx_policy_active()) mpx_policy_set_cmd(vx, vy, wz);
-        return status_reply(req, "200 OK", nullptr);
+        return live_reply(req);
     }
     if (strcmp(action, "keepalive") == 0) {
         mpx_policy_keepalive();
-        return status_reply(req, "200 OK", nullptr);
+        return live_reply(req);
     }
     if (strcmp(action, "stop") == 0) {
         mpx_policy_stop("stopped from the app");
@@ -622,11 +741,20 @@ esp_err_t policy_post_handler(httpd_req_t *req)
         s_bench_offline = false;
         return status_reply(req, "200 OK", nullptr);
     }
+    if (strcmp(action, "getup_builtin") == 0) {
+        /* back to the built-in get-up: the uploaded one removed */
+        char why[96] = "";
+        if (mpx_policy_forget_getup(why, sizeof(why)) != ESP_OK) return status_reply(req, "409 Conflict", why);
+        return status_reply(req, "200 OK", nullptr);
+    }
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                               "action: run | getup | climb | cmd | keepalive | stop | test | bench | weights | policy");
+                               "action: run | getup | climb | cmd | keepalive | stop | test | bench | weights | policy"
+                               " | getup_builtin");
 }
 
-/* POST /v1/policy/upload: a walk policy (.mpxp, `mpx rl upload`), the raw file as the body.
+/* POST /v1/policy/upload: a policy (.mpxp, `mpx rl upload`), the raw file as the body. A walk or any skill that is
+ * not a get-up becomes "custom" (the walk slot, the Skills sheet); a get-up (its header's GETUP flag: a version 2
+ * after_fall skill, or a version 1 get-up) becomes the robot's get-up (MPX_POLICY_CUSTOM_GETUP_FILE).
  *
  * Streamed to a temporary file in 4 KB pieces (a walk is ~400 KB), checked for the MPXP magic, moved over
  * MPX_POLICY_CUSTOM_FILE, then selected as "custom": the same checks, placement and self-test as a built-in, and
@@ -644,7 +772,7 @@ esp_err_t policy_upload_handler(httpd_req_t *req)
     if (s_offline || mpx_policy_active() || bench_running()) {
         return status_reply(req, "409 Conflict", "a run or a test is on");
     }
-    static constexpr const char *PART = MPX_POLICY_CUSTOM_FILE ".part";
+    static constexpr const char *PART = "/fs/rl_upload.part";
     FILE *f = fopen(PART, "wb");
     char *buf = static_cast<char *>(malloc(4096));
     if (!f || !buf) {
@@ -656,12 +784,14 @@ esp_err_t policy_upload_handler(httpd_req_t *req)
     size_t total = 0;
     int timeouts = 0;
     const char *fail = nullptr;
+    bool getup = false;   // decided from the header (the first piece holds it)
     while (total < len && !fail) {
         const size_t want = (len - total) < 4096 ? (len - total) : 4096;
         const int got = httpd_req_recv(req, buf, want);
         if (got == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
         if (got <= 0) { fail = "the upload was cut off"; break; }
         if (total == 0 && (got < 4 || memcmp(buf, "MPXP", 4) != 0)) { fail = "not a .mpxp policy file"; break; }
+        if (total == 0) getup = mpx_policy_file_is_getup(buf, static_cast<size_t>(got));
         if (fwrite(buf, 1, static_cast<size_t>(got), f) != static_cast<size_t>(got)) {
             fail = "flash full: the policy file could not be written";
             break;
@@ -676,12 +806,24 @@ esp_err_t policy_upload_handler(httpd_req_t *req)
                  static_cast<unsigned>(len), fail);
         return status_reply(req, "400 Bad Request", fail);
     }
-    remove(MPX_POLICY_CUSTOM_FILE);
-    if (rename(PART, MPX_POLICY_CUSTOM_FILE) != 0) {
+    const char *dest = getup ? MPX_POLICY_CUSTOM_GETUP_FILE : MPX_POLICY_CUSTOM_FILE;
+    remove(dest);
+    const bool stored = rename(PART, dest) == 0;
+    if (!getup) mpx_policy_custom_changed();   // written or gone: the status must not answer from memory
+    if (!stored) {
         remove(PART);
         return status_reply(req, "500 Internal Server Error", "cannot store the policy file");
     }
-    ESP_LOGI(TAG, "uploaded policy saved: %s (%u bytes)", MPX_POLICY_CUSTOM_FILE, static_cast<unsigned>(total));
+    ESP_LOGI(TAG, "uploaded %s saved: %s (%u bytes)", getup ? "get-up" : "policy", dest, static_cast<unsigned>(total));
+    if (getup) {
+        /* the robot's get-up from now on: loaded and self-tested now; refused, the built-in one stays */
+        char why[96] = "";
+        if (mpx_policy_reload_getup(why, sizeof(why)) != ESP_OK) {
+            ESP_LOGW(TAG, "uploaded get-up refused: %s", why);
+            return status_reply(req, "422 Unprocessable Entity", why);
+        }
+        return status_reply(req, "200 OK", nullptr);
+    }
 
     char why[96] = "";
     if (mpx_policy_select(MPX_POLICY_CUSTOM_ID, why, sizeof(why)) != ESP_OK) {

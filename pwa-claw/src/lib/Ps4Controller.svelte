@@ -95,7 +95,7 @@
     attitudeSending = true;
     attitudeInFlight = (async () => {
       try {
-        await fetch(url, { cache: "no-store" });
+        await fetch(url, { method: "POST", cache: "no-store" });
       } catch { /* transient; further stick movement retries */ }
     })().finally(() => {
       attitudeSending = false;
@@ -114,7 +114,7 @@
     await attitudeInFlight;
     attitudeLastSent = `/v1/robot/attitude?roll=${roll}&pitch=${pitch}&yaw=${yaw}&speed_dps=60`;
     try {
-      await fetch(`/v1/robot/attitude?roll=${roll}&pitch=${pitch}&yaw=${yaw}&speed_dps=60`, { cache: "no-store" });
+      await fetch(`/v1/robot/attitude?roll=${roll}&pitch=${pitch}&yaw=${yaw}&speed_dps=60`, { method: "POST", cache: "no-store" });
     } catch { /* power-off still gates every subsequent control */ }
   }
 

@@ -4,6 +4,13 @@ Policies trained in simulation run on the robot's ESP32-S3 and drive the
 twelve servos without a Raspberry Pi. **Settings → RL walk** starts and steers
 a policy, selects the built-in networks and reads timing logs.
 
+Any skill, not only walks: a `.mpxp` file says which inputs its network reads
+and how it runs (continuous, a one-shot motion, a get-up), and the runner
+follows it, so a new skill made of the existing input blocks needs no firmware
+change, only `mpx rl export` / `upload`. See
+[RL_SKILL_CONTRACT.md](RL_SKILL_CONTRACT.md). Uploaded skills run from
+**Skills → RL skills**; an uploaded get-up becomes the robot's get-up.
+
 ## Integration with the full firmware
 
 `CONFIG_APP_POLICY_ENABLE` is on in `sdkconfig.defaults`; the normal agent,
@@ -174,6 +181,6 @@ Run it once each way with the same bits to see what Wi-Fi costs the network.
 | Route | |
 |---|---|
 | `GET /v1/policy` | state, the loaded policy, the last run's numbers |
-| `POST /v1/policy` | `{"action":"run","seconds":10,"vx":0.05,…}` (`"offline":true`: Wi-Fi off for the run), `getup`, `cmd` (the stick, also the dead-man), `keepalive`, `stop`, `test` (self-test), `policy` (switch the walk), `weights` (32/16/8), `bench` (the size test) |
+| `POST /v1/policy` | `{"action":"run","seconds":10,"vx":0.05,…}` (`"offline":true`: Wi-Fi off for the run), `getup`, `cmd` (the stick, also the dead-man), `keepalive` (both answer a short `"live":true` reply, only what changes during a run: merge it into the full status; the full one cost the RL tick up to 5 ms per reply), `getup_builtin` (forget an uploaded get-up), `stop`, `test` (self-test), `policy` (switch the walk), `weights` (32/16/8), `bench` (the size test) |
 | `GET /v1/policy/log` | the last logged run, CSV, one line per 20 ms step |
 | `GET /v1/policy/bench` | the size test's result |
