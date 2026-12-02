@@ -616,8 +616,15 @@
   // Leaving the page stops the run (the dead-man would anyway).
   onDestroy(() => {
     if (benchTimer) clearTimeout(benchTimer);
-    // Balance + get up keeps going without this page (it stands still): only its Stop ends it
-    if (active && !st?.keep_up) fetch("/v1/policy", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) }).catch(() => {});
+    // Balance + get up keeps going without this page (it stands still): only its Stop ends it.
+    // A policy only loaded (no run) is let go too: it holds the robot's voice and memory, which blocked
+    // the chat ("a skill or policy is running") until something ran and stopped. Not with "always gets
+    // back up" on: that keeps it loaded on purpose.
+    const loadedIdle = !active && st?.loaded && !st?.auto_right;
+    if ((active && !st?.keep_up) || loadedIdle) {
+      fetch("/v1/policy", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop" }), keepalive: true }).catch(() => {});
+    }
   });
 
   // ── The stick ──

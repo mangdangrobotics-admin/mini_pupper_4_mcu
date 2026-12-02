@@ -233,8 +233,21 @@
     }
   }
 
+  // Leaving with the policy only loaded (no run): let it go. A loaded policy holds the robot's voice and
+  // memory, which blocked the chat ("a skill or policy is running") until something ran and stopped. Not
+  // during a run (Stop is the button), nor with "always gets back up" on (it keeps the policy loaded).
+  let released = false;
+  function releaseIfIdle() {
+    if (released || !st?.loaded || st?.active || st?.auto_right) return;
+    released = true;
+    fetch("/v1/policy", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "stop" }), keepalive: true }).catch(() => {});
+  }
+  $effect(() => () => releaseIfIdle());   // the sheet unmounted another way (the page changed)
+
   async function close() {
     if (ours) await stop();
+    else releaseIfIdle();
     onClose?.();
   }
 

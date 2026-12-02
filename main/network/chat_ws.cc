@@ -42,8 +42,23 @@
 #include "voice/voice_glue.h"
 #include "voice/voice_phone_audio.h"
 #endif
+#if CONFIG_APP_POLICY_ENABLE
+#include "rl/mpx_policy.h"
+#endif
 
 static const char *TAG = "chat_ws";
+
+namespace {
+/* An RL run (not a policy that is only loaded): mpx_policy_active(). */
+bool policy_running()
+{
+#if CONFIG_APP_POLICY_ENABLE
+    return mpx_policy_active();
+#else
+    return false;
+#endif
+}
+}  // namespace
 
 namespace network {
 namespace {
@@ -2244,12 +2259,21 @@ esp_err_t chat_ws_handler(httpd_req_t *req)
                 problem = "Nothing to send: the message has no text.";
             } else if (!session[0]) {
                 problem = "The message has no session_id.";
-            } else if (skill_running() || voice_glue::held()) {
-                /* A skill or on-device policy has the robot to itself
-                 * (voice_glue::hold), so a new agent turn would start a model
-                 * request and tool loop underneath it. Refuse, do not queue. */
-                problem = "A skill or policy is running on the robot. Wait for it to finish "
-                          "(or stop it), then send the message again.";
+            } else if (skill_running() || policy_running()) {
+                /* A skill or an RL run has the robot to itself, so a new agent
+                 * turn would start a model request and tool loop underneath it.
+                 * Refuse, do not queue. Only a run counts: an RL policy that is
+                 * merely loaded (an RL skill's page opened, "always gets back
+                 * up") also holds voice (voice_glue::held()), and refusing on
+                 * that blocked the chat until the robot ran and stopped a skill,
+                 * with this message claiming one was running. */
+                problem = skill_running()
+                    ? "A skill is running on the robot. Wait for it to finish (or stop it), then send the "
+                      "message again."
+                    : "An RL skill is running on the robot. Wait for it to finish (or stop it), then send "
+                      "the message again.";
+                ESP_LOGW(TAG, "chat refused: skill running %d ('%s'), RL run %d", skill_running() ? 1 : 0,
+                         skill_running_name(), policy_running() ? 1 : 0);
             } else {
                 if (client) client->step_seq = 0;
                 const esp_err_t err = agent::submit(session, text);
