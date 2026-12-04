@@ -634,9 +634,9 @@ config APP_RL_GUARD_CUR_MS
 config APP_RL_GUARD_TEMP_DC
     int "RL guard: housing temperature limit (0.1 degC)"
     range 300 1500
-    default 600
+    default 750
     help
-        600 = 60.0 degC. The housing lags the winding, so this is a
+        750 = 75.0 degC. The housing lags the winding, so this is a
         backstop, not a thermal model. 1500 = off (readings above 150 degC
         are not temperatures and never count).
 
