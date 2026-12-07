@@ -23,8 +23,8 @@ to install. It works the same way for **SKU1** and **SKU2**: only the file name 
 
 | Robot | A. Update, at **0x10000** | B. Clean install, at **0x0** |
 |---|---|---|
-| **SKU1** (short body) | `MPX-Dog_SKU1_update_<date>.bin` | `MPX-Dog_SKU1_full_<date>.bin` |
-| **SKU2** (long body) | `MPX-Dog_SKU2_update_<date>.bin` | `MPX-Dog_SKU2_full_<date>.bin` |
+| **SKU1** (short body) | `mp4-updateflash-SKU1_<version>.bin` | `mp4-full-reflash-SKU1_<version>.bin` |
+| **SKU2** (long body) | `mp4-updateflash-SKU2_<version>.bin` | `mp4-full-reflash-SKU2_<version>.bin` |
 
 **You need:** Chrome or Edge on a computer, and a USB **data** cable (some cables only charge).
 
@@ -58,7 +58,7 @@ The address box **starts at `0x1000`**, which is wrong for this robot: change it
 ![The address box starts as 0x1000](images/flashing/3b_default_0x1000.png)
 
 1. **Flash Address:** `0x10000`
-2. **Choose File:** `MPX-Dog_SKU1_update_<date>.bin` (SKU2: `MPX-Dog_SKU2_update_<date>.bin`)
+2. **Choose File:** `mp4-updateflash-SKU1_<version>.bin` (SKU2: `mp4-updateflash-SKU2_<version>.bin`)
 3. Leave *Flash Mode*, *Flash Frequency* and *Flash Size* on **keep**.
 4. Leave **Erase all** unticked.
 5. Click **Program**. Writing takes about 2.5 minutes: do not unplug the robot.
@@ -91,7 +91,7 @@ uploaded files. The robot's identity is kept (it is in eFuse and cannot be erase
 
 1. Steps [1](#1-open-the-page-and-connect) and [2](#2-pick-the-robots-port) as above.
 2. **Flash Address:** `0x0`
-3. **Choose File:** `MPX-Dog_SKU1_full_<date>.bin` (SKU2: `MPX-Dog_SKU2_full_<date>.bin`)
+3. **Choose File:** `mp4-full-reflash-SKU1_<version>.bin` (SKU2: `mp4-full-reflash-SKU2_<version>.bin`)
 4. Tick **Erase all**.
 5. Click **Program**. Erasing and writing take about 3 minutes.
 
@@ -125,11 +125,11 @@ The same with Python's `esptool` (`pip install esptool`). Use your port: `COM17`
 
 ```bash
 # A. Update
-python -m esptool --chip esp32s3 -p COM17 -b 460800 write_flash 0x10000 MPX-Dog_SKU1_update_<date>.bin
+python -m esptool --chip esp32s3 -p COM17 -b 460800 write_flash 0x10000 mp4-updateflash-SKU1_<version>.bin
 
 # B. Clean install
 python -m esptool --chip esp32s3 -p COM17 erase_flash
-python -m esptool --chip esp32s3 -p COM17 -b 460800 write_flash 0x0 MPX-Dog_SKU1_full_<date>.bin
+python -m esptool --chip esp32s3 -p COM17 -b 460800 write_flash 0x0 mp4-full-reflash-SKU1_<version>.bin
 ```
 
 ## Troubleshooting

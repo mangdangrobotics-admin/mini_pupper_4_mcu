@@ -341,7 +341,7 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 # nothing, and a factory image must not differ from a dev image in its fuse map.
 CONFIG_EFUSE_CUSTOM_TABLE=y
 # Backflips are refused above 12.0 V (a full battery over-rotates the flip): robot/battery.cc
-CONFIG_APP_BACKFLIP_MAX_MV=12000
+CONFIG_APP_BACKFLIP_MAX_MV=0
 
 # Music off (no internet radio / audio links on the speaker): the player and its decoders are not built,
 # ~300 KB more free PSRAM. Voice is unchanged. Turn it back on in menuconfig (Music) if you want it.

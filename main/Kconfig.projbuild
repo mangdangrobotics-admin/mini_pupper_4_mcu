@@ -204,7 +204,7 @@ config APP_MARKETPLACE_DEPLOY_TIMEOUT_S
     config APP_BACKFLIP_MAX_MV
         int "Backflip: refuse above this battery voltage (mV, 0 = no limit)"
         range 0 20000
-        default 12000
+        default 0
         help
             A full battery makes the servos stronger and the flip
             over-rotates: above this the backflips are refused (the app,

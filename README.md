@@ -36,8 +36,8 @@ No toolchain needed. Download the `.bin` for your robot from the
 
 | Your robot | New robot, or a clean start | Update a robot that is already set up |
 |---|---|---|
-| SKU1 | `MPX-Dog_SKU1_full_<date>.bin` at **0x0** | `MPX-Dog_SKU1_update_<date>.bin` at **0x10000** |
-| SKU2 | `MPX-Dog_SKU2_full_<date>.bin` at **0x0** | `MPX-Dog_SKU2_update_<date>.bin` at **0x10000** |
+| SKU1 | `mp4-full-reflash-SKU1_<version>.bin` at **0x0** | `mp4-updateflash-SKU1_<version>.bin` at **0x10000** |
+| SKU2 | `mp4-full-reflash-SKU2_<version>.bin` at **0x0** | `mp4-updateflash-SKU2_<version>.bin` at **0x10000** |
 
 Connect the robot over USB, then either:
 
@@ -47,7 +47,7 @@ Connect the robot over USB, then either:
 - **Command line:**
   ```bash
   pip install esptool
-  python -m esptool --chip esp32s3 -p COM5 -b 460800 write_flash 0x0 MPX-Dog_SKU1_full_<date>.bin
+  python -m esptool --chip esp32s3 -p COM5 -b 460800 write_flash 0x0 mp4-full-reflash-SKU1_<version>.bin
   ```
 
 A `full` image erases Wi-Fi, servo calibration and settings; an `update` keeps them. Step by
