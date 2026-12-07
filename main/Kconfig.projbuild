@@ -204,7 +204,7 @@ config APP_MARKETPLACE_DEPLOY_TIMEOUT_S
     config APP_BACKFLIP_MAX_MV
         int "Backflip: refuse above this battery voltage (mV, 0 = no limit)"
         range 0 20000
-        default 12000
+        default 0
         help
             A full battery makes the servos stronger and the flip
             over-rotates: above this the backflips are refused (the app,
@@ -634,7 +634,7 @@ config APP_RL_GUARD_CUR_MS
 config APP_RL_GUARD_TEMP_DC
     int "RL guard: housing temperature limit (0.1 degC)"
     range 300 1500
-    default 600
+    default 750
     help
         600 = 60.0 degC. The housing lags the winding, so this is a
         backstop, not a thermal model. 1500 = off (readings above 150 degC
@@ -984,4 +984,4 @@ config ESP_BOARD_DEV_LCD_TOUCH_SUB_I2C_SUPPORT
 
 endmenu
 
-endmenu
+endmenu
