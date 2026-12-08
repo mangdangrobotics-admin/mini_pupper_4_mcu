@@ -119,6 +119,7 @@
   let detailSkill = $state(null);
   let detailData = $state(null);
   let detailManifest = $state(null);
+  const detailBanner = $derived(detailSkill?.banner_url || detailManifest?.banner_url || "");
   let detailLoading = $state(false);
   let actionInFlight = $state(null);
 
@@ -532,6 +533,19 @@
             </div>
           </div>
         </div>
+
+        {#if detailBanner}
+          <div class="d-banner">
+            <img
+              src={detailBanner}
+              alt="{detailManifest?.name || detailSkill.title} banner"
+              loading="lazy"
+              referrerpolicy="no-referrer"
+              onload={(e) => e.currentTarget.parentElement.classList.remove("broken")}
+              onerror={(e) => e.currentTarget.parentElement.classList.add("broken")}
+            >
+          </div>
+        {/if}
 
         {#if detailLoading}
           <div class="sk-block" aria-hidden="true"></div>
@@ -990,7 +1004,7 @@
     overflow: hidden;
   }
   .app-ico.motion { background: #CFE3FF; }
-  .app-ico img { width: 100%; height: 100%; object-fit: cover; }
+  .app-ico img { width: 100%; height: 100%; object-fit: contain; }
   .app-ico.has-image:not(.broken) { background: var(--ground); }
   .app-ico.has-image:not(.broken) i { display: none; }
   .app-ico:global(.broken) img { display: none; }
@@ -1023,6 +1037,9 @@
   /* detail */
   .topbar { display: flex; }
   .d-hero { display: flex; gap: 18px; align-items: center; }
+  .d-banner { aspect-ratio: 16 / 9; border-radius: 18px; overflow: hidden; background: var(--ground); }
+  .d-banner img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .d-banner:global(.broken) { display: none; }
   .d-txt { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   .d-txt h1 { font-size: 24px; font-weight: 800; letter-spacing: -0.01em; }
   .d-sub { font-size: 14px; color: var(--sub); }
