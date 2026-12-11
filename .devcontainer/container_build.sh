@@ -1,7 +1,7 @@
 #!/bin/bash
 
 if [[ "$OSTYPE" == "darwin"* ]]; then
-container build -t devcontainer:latest
+container build -t devcontainer:latest $PWD
 else
-docker build -t devcontainer:latest
+docker build -t devcontainer:latest $PWD
 fi
