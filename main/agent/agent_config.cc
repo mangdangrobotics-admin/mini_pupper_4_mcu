@@ -4,6 +4,8 @@
 #include <cstring>
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "mbedtls/md.h"
 #include "mpx_identity.h"
 #include "nvs.h"
@@ -28,6 +30,9 @@ constexpr const char *kKeyAuthType   = "auth_type";
 constexpr const char *kKeyMaxTokensF = "max_toks_f";
 constexpr const char *kKeyApiKey     = "api_key";
 
+constexpr const char *kPrefsNamespace = "agent_prefs";
+constexpr const char *kKeyIntentCache = "intent_cache";
+
 constexpr const char *kDefaultAuthType       = "bearer";
 constexpr const char *kDefaultMaxTokensField = "max_tokens";
 
@@ -39,6 +44,14 @@ constexpr size_t kMaxShort = 32;
 
 bool s_mode_loaded = false;
 Mode s_mode = Mode::MangDang;    /* zero setup is the default */
+bool s_intent_cache_loaded = false;
+bool s_intent_cache_enabled = true;
+SemaphoreHandle_t s_pref_mutex = xSemaphoreCreateMutex();
+
+struct PrefLock {
+	bool held = s_pref_mutex && xSemaphoreTake(s_pref_mutex, portMAX_DELAY) == pdTRUE;
+	~PrefLock() { if (held) xSemaphoreGive(s_pref_mutex); }
+};
 
 std::string nvs_read(nvs_handle_t h, const char *key, size_t max_len)
 {
@@ -127,6 +140,40 @@ esp_err_t save_mode(Mode m)
 		s_mode = m;
 		s_mode_loaded = true;
 		ESP_LOGW(TAG, "AI mode -> %s", mode_name(m));
+	}
+	return err;
+}
+
+bool intent_cache_enabled()
+{
+	PrefLock lock;
+	if (!s_intent_cache_loaded) {
+		nvs_handle_t h;
+		if (nvs_open(kPrefsNamespace, NVS_READONLY, &h) == ESP_OK) {
+			uint8_t enabled = 1;
+			if (nvs_get_u8(h, kKeyIntentCache, &enabled) == ESP_OK) {
+				s_intent_cache_enabled = enabled != 0;
+			}
+			nvs_close(h);
+		}
+		s_intent_cache_loaded = true;
+	}
+	return s_intent_cache_enabled;
+}
+
+esp_err_t save_intent_cache_enabled(bool enabled)
+{
+	PrefLock lock;
+	nvs_handle_t h;
+	esp_err_t err = nvs_open(kPrefsNamespace, NVS_READWRITE, &h);
+	if (err != ESP_OK) return err;
+	err = nvs_set_u8(h, kKeyIntentCache, enabled ? 1 : 0);
+	if (err == ESP_OK) err = nvs_commit(h);
+	nvs_close(h);
+	if (err == ESP_OK) {
+		s_intent_cache_enabled = enabled;
+		s_intent_cache_loaded = true;
+		ESP_LOGI(TAG, "intent cache -> %s", enabled ? "enabled" : "disabled");
 	}
 	return err;
 }

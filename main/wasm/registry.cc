@@ -101,6 +101,39 @@ std::string json_str(const cJSON *obj, const char *key)
                                                  : std::string();
 }
 
+/* Metadata goes into an LLM tool result. Keep one badly-authored manifest
+ * from consuming the whole context window, and keep descriptions on one line. */
+std::string prompt_text(std::string text, std::size_t max_bytes)
+{
+    for (char &c : text) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    }
+    if (text.size() > max_bytes) {
+        std::size_t cut = max_bytes;
+        while (cut > 0 &&
+               (static_cast<unsigned char>(text[cut]) & 0xc0) == 0x80) {
+            --cut;
+        }
+        text.resize(cut);
+    }
+    return text;
+}
+
+void add_keywords(Entry &out, const cJSON *root, const char *key)
+{
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (!cJSON_IsArray(items)) return;
+    const cJSON *item = nullptr;
+    cJSON_ArrayForEach(item, items) {
+        if (out.keywords.size() >= 12) return;
+        if (!cJSON_IsString(item) || !item->valuestring || !item->valuestring[0]) continue;
+        const std::string keyword = prompt_text(item->valuestring, 48);
+        if (std::find(out.keywords.begin(), out.keywords.end(), keyword) == out.keywords.end()) {
+            out.keywords.push_back(keyword);
+        }
+    }
+}
+
 bool is_skill_file(const std::string &name)
 {
     if (name.size() < 6) return false;
@@ -121,7 +154,23 @@ bool parse_module(const uint8_t *wasm, std::size_t len, Entry &out)
     if (!root) return false;
 
     out.slug          = json_str(root, "slug");
+    out.title         = prompt_text(json_str(root, "title"), 80);
+    if (out.title.empty()) out.title = prompt_text(json_str(root, "name"), 80);
+    out.description   = prompt_text(json_str(root, "description"), 240);
+    if (out.description.empty()) {
+        out.description = prompt_text(json_str(root, "summary"), 240);
+    }
+    if (out.description.empty()) {
+        out.description = prompt_text(json_str(root, "desc"), 240);
+    }
+    if (out.description.empty()) {
+        out.description = prompt_text(json_str(root, "readme"), 240);
+    }
     out.provides_gait = json_str(root, "provides_gait");
+    out.keywords.clear();
+    add_keywords(out, root, "tags");
+    add_keywords(out, root, "aliases");
+    add_keywords(out, root, "triggers");
 
     const cJSON *abi = cJSON_GetObjectItemCaseSensitive(root, "abi");
     if (cJSON_IsNumber(abi)) out.abi = abi->valueint;
@@ -170,6 +219,8 @@ void rescan()
         Entry e;
         e.file = path;
         e.slug = path.substr(1, path.size() - 6);
+        e.title = e.slug;
+        e.description = "Runs the installed WebAssembly program '" + e.slug + "'.";
         if (bytes.empty()) {
             e.valid = false;
             e.error = "skill is empty or unreadable";
@@ -205,6 +256,12 @@ void rescan()
             parse_module(bytes.data(), bytes.size(), e);
         }
         if (e.slug.empty()) e.slug = path.substr(1, path.size() - 6);
+        if (e.title.empty()) e.title = e.slug;
+        if (e.description.empty()) {
+            e.description = e.provides_gait.empty()
+                ? "Runs the installed WebAssembly program '" + e.slug + "'."
+                : "Performs the installed movement '" + e.provides_gait + "'.";
+        }
         next.push_back(std::move(e));
     }
 
@@ -299,6 +356,12 @@ std::string to_json()
         cJSON *item = cJSON_CreateObject();
         cJSON_AddStringToObject(item, "slug", e.slug.c_str());
         cJSON_AddStringToObject(item, "file", e.file.c_str());
+        cJSON_AddStringToObject(item, "title", e.title.c_str());
+        cJSON_AddStringToObject(item, "description", e.description.c_str());
+        cJSON *keywords = cJSON_AddArrayToObject(item, "keywords");
+        for (const std::string &keyword : e.keywords) {
+            cJSON_AddItemToArray(keywords, cJSON_CreateString(keyword.c_str()));
+        }
         cJSON_AddNumberToObject(item, "abi", e.abi);
         cJSON_AddStringToObject(item, "provides_gait", e.provides_gait.c_str());
         cJSON_AddBoolToObject(item, "autorun", e.autorun);

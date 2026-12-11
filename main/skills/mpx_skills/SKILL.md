@@ -35,14 +35,27 @@ Everything below is about the second kind.
 
 ## Finding out what is installed
 
-`mpx_list_skills` is the only source of truth. It returns each module's file
-name, the name it calls itself, whether it starts at boot, and whether it is a
-*behaviour*. Do not guess file names — a skill someone mentions by nickname may
-not be installed at all, and there is no fuzzy matching.
+For a named robot motion or posture, use `robot_discover_motion` first. It
+checks built-ins and this installed-skill index together and returns exact
+invocations without moving the robot. For other installed programs,
+`mpx_list_skills` is the concise installed-skill index. It returns each
+module's exact `id` and `file`, human-readable `title`, semantic `keywords`,
+`kind` (`movement` or `program`), whether it is `runnable`, and an exact
+structured `invoke` object. Match requests against id, title and keywords
+rather than guessing from a verb. Call `mpx_skill_info` with an exact listed id
+or file to read the full capability `description` and metadata. Never construct
+`{action}.wasm`. If nothing matches, say the requested skill is not installed
+and do not run or suggest a substitute unless the user explicitly asks for
+alternatives.
 
-Some skills declare a movement name. Those names also work in `robot_move`,
-and this is the only place they are listed — `robot_get_state.movements`
-returns the built-ins only.
+When an `[Intent cache]` section supplies a matching previously successful
+`invoke`, use it directly instead of repeating this discovery. Cached entries
+can be stale: if one is rejected, fall back to the installed-skill index.
+
+Follow `invoke` exactly. Unambiguous skill movement names call `robot_move`
+and also appear in `robot_get_state.movements`. Programs, duplicate movement
+names, and names shadowed by a built-in call `mpx_run_skill` with the exact
+installed `file`, avoiding wrong-motion dispatch.
 
 ## Running one
 
@@ -51,6 +64,13 @@ is refused rather than queued. That is deliberate: a queue means the robot
 performing a movement someone asked for long enough ago that they have stopped
 expecting it. If you get "a skill is already running", either stop it or tell
 the user what is running — do not retry.
+
+`mpx_run_skill` accepts only an exact installed `id` or `file`; unknown names
+are refused. Do not append `.wasm` or retry with a different skill. It starts
+asynchronously and returns `status: "running"` before completion. Tell the user
+it has started, not that it failed or already finished. Call `mpx_skill_status`
+only when completion state is needed: it distinguishes `running`, `succeeded`,
+`stopped`, and `failed` and includes the sandbox result code when finished.
 
 `params` is a flat `name=value;name=value` string, not JSON, and what a given
 skill accepts is not discoverable. Pass it only when the user has told you

@@ -19,6 +19,7 @@
 #include "esp_log.h"
 
 #include "agent/agent_lua.h"
+#include "agent/intent_cache.h"
 #include "agent/robot_tools.h"
 #include "app_capabilities.h"
 #include "claw_cap.h"
@@ -57,7 +58,8 @@ constexpr size_t kGroupCount = sizeof(s_groups) / sizeof(s_groups[0]);
 /* Which table row each trampoline runs. */
 const Tool *s_slot_tool[kMaxTools];
 
-esp_err_t run_slot(size_t slot, const char *input_json, char *output, size_t output_size)
+esp_err_t run_slot(size_t slot, const char *input_json, const claw_cap_call_context_t *ctx,
+                   char *output, size_t output_size)
 {
     if (!output || output_size == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -75,8 +77,17 @@ esp_err_t run_slot(size_t slot, const char *input_json, char *output, size_t out
      * robot_tools' table. */
     cJSON *args = (input_json && input_json[0]) ? cJSON_Parse(input_json) : nullptr;
     const Reply r = robot_tools::run(*tool, args);
+    if (!r.error && ctx && ctx->caller == CLAW_CAP_CALLER_ROOT_AGENT) {
+        intent_cache::note_success(ctx->request_id, ctx->user_text,
+                                   tool->name, args, r.text.c_str());
+    }
     cJSON_Delete(args);
-    snprintf(output, output_size, "%s", r.text.c_str());
+    const int written = snprintf(output, output_size, "%s", r.text.c_str());
+    if (written < 0 || static_cast<size_t>(written) >= output_size) {
+        snprintf(output, output_size,
+                 "Error: %s result exceeded the tool output buffer", tool->name);
+        return ESP_ERR_INVALID_SIZE;
+    }
     return r.error ? ESP_ERR_INVALID_ARG : ESP_OK;
 }
 
@@ -84,8 +95,7 @@ template <size_t Slot>
 esp_err_t trampoline(const char *input_json, const claw_cap_call_context_t *ctx,
                      char *output, size_t output_size)
 {
-    (void)ctx;
-    return run_slot(Slot, input_json, output, output_size);
+    return run_slot(Slot, input_json, ctx, output, output_size);
 }
 
 template <size_t... Slots>

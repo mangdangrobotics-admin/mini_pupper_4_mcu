@@ -20,10 +20,19 @@ it, and read its state. You cannot see through it — it has no camera.
 
 ## Before moving it
 
-Call `robot_get_state` first if you have not already this conversation. It
-returns the movement names that actually exist on this robot, which is the
-list to choose from — do not invent names, and do not assume a name from
-another robot works here.
+For every requested named motion or posture, call `robot_discover_motion`
+first unless a matching `[Intent cache]` invoke is supplied. This read-only
+discovery checks built-in movements and installed skills together. Act only
+when `available` is true, and execute the selected match's `invoke` object
+exactly. For `related_only` or `ambiguous` results, ask before choosing a
+motion; for `unavailable`, say the action is unavailable. Related and
+description-only matches require explicit user confirmation. Never turn an
+unavailable action into a gait
+setting or pose: in particular, `height: 0` does **not** mean sit.
+
+Call `robot_get_state` before changing gait settings or when servo, battery,
+or motion state is needed. It returns movement names and the hottest servo.
+Do not invent names or assume a name from another robot works here.
 
 It also reports the hottest servo. Above about 60 °C, stop and say so rather
 than continuing to move; these are hobby servos in a small robot and heat is
@@ -91,8 +100,22 @@ refused with the reason: tell the user it needs to walk a little first.
 place. `none` stops.
 
 Installed skills can add their own movement names; those work here too, and
-`robot_get_state` does not list them — `mpx_list_skills` does. A built-in name
-always wins over a skill's.
+both `robot_get_state` and `mpx_list_skills` list them. A built-in name always
+wins over a skill's.
+
+**Unavailable motion:** if `robot_discover_motion` returns no confirmed
+match, say it is not available. Do not silently perform, substitute, or
+suggest another motion. Only offer alternatives when the user explicitly
+asks what the robot can do or asks for an alternative. A
+`movement_unavailable` tool result is a truthful refusal, not a cue to retry
+with a different movement.
+
+**Installed motion:** a matching `[Intent cache]` invoke can be used directly.
+Otherwise discovery searches skill ids, titles, keywords and descriptions
+alongside built-ins. Follow the returned `invoke` object exactly. Unambiguous
+movement entries use `robot_move`; programs and conflicting movement names
+use `mpx_run_skill` with the exact file. Never turn a verb into
+`{action}.wasm` or guess a file name.
 
 ## Poses
 
@@ -107,7 +130,9 @@ speed.
 
 ## Settings
 
-`robot_set_config` changes how walking feels and persists it to flash:
+`robot_set_config` only tunes explicit numeric walking settings and persists
+them to flash. Never use it to perform or imitate a requested action such as
+sit, lie, dance, or jump; use `robot_discover_motion` instead:
 
 | Field | Meaning | Sensible range |
 |---|---|---|

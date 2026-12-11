@@ -8,9 +8,12 @@
 
 #include "agent/robot_tools.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "esp_log.h"
@@ -18,8 +21,10 @@
 
 #include "mpx_robot.h"
 #include "robot/battery.h"
+#include "agent/intent_cache.h"
 #include "network/http_server.h"
 #include "wasm/registry.h"
+#include "wasm/wasm_sandbox.h"
 
 #if CONFIG_APP_DISPLAY_ENABLE
 #include "cap_display.h"
@@ -99,6 +104,277 @@ Reply not_ready()
 
 /* ── robot ───────────────────────────────────────────────────────────── */
 
+void add_skill_invoke(cJSON *object, const skills::Entry &e);
+
+bool is_builtin_movement(const std::string &movement)
+{
+    for (int k = 0; k < mpx_robot_gait_name_count(); k++) {
+        const char *name = mpx_robot_gait_name_at(k);
+        if (name && movement == name) return true;
+    }
+    return false;
+}
+
+void add_available_movements(cJSON *array)
+{
+    for (int k = 0; k < mpx_robot_gait_name_count(); k++) {
+        if (const char *name = mpx_robot_gait_name_at(k)) {
+            if (std::strcmp(name, "none") != 0) {
+                cJSON_AddItemToArray(array, cJSON_CreateString(name));
+            }
+        }
+    }
+    for (const skills::Entry &e : skills::all()) {
+        if (!e.valid || e.provides_gait.empty() || is_builtin_movement(e.provides_gait)) {
+            continue;
+        }
+        const std::optional<skills::Entry> unique = skills::by_gait(e.provides_gait.c_str());
+        if (unique && unique->file == e.file) {
+            cJSON_AddItemToArray(array, cJSON_CreateString(e.provides_gait.c_str()));
+        }
+    }
+}
+
+std::string motion_search_text(const std::string &text)
+{
+    std::string out;
+    out.reserve(text.size() + 1);
+    bool space = true;
+    for (unsigned char c : text) {
+        /* Preserve UTF-8 bytes; only ASCII case folding is needed for the
+         * built-in names and manifests remain searchable in any language. */
+        if (c >= 0x80 || std::isalnum(c)) {
+            if (space && !out.empty()) out += ' ';
+            out += static_cast<char>(c < 0x80 ? std::tolower(c) : c);
+            space = false;
+        } else {
+            space = true;
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> motion_words(const std::string &text)
+{
+    std::vector<std::string> words;
+    const std::string normalized = motion_search_text(text);
+    size_t start = 0;
+    while (start < normalized.size()) {
+        const size_t end = normalized.find(' ', start);
+        const std::string word = normalized.substr(
+            start, end == std::string::npos ? end : end - start);
+        if (!word.empty()) words.push_back(word);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return words;
+}
+
+bool motion_word_in(const std::vector<std::string> &words, const char *word)
+{
+    return std::find(words.begin(), words.end(), word) != words.end();
+}
+
+bool motion_query_ignored(const std::string &word)
+{
+    static constexpr const char *kIgnored[] = {
+        "a", "an", "can", "could", "do", "does", "for", "go", "i",
+        "just", "make", "me", "now", "please", "pupper", "robot", "the",
+        "to", "want", "would", "you", "your",
+    };
+    return std::find(std::begin(kIgnored), std::end(kIgnored), word) != std::end(kIgnored);
+}
+
+struct MotionMatch {
+    int score = 0;
+    const char *kind = "related";
+};
+
+/* Only exact structured metadata confirms an action. Descriptions and token
+ * overlap are discovery hints, never authority to move the robot. */
+MotionMatch motion_match(const std::string &query, const std::vector<std::string> &names,
+                         const std::vector<std::string> &keywords,
+                         const std::string &description)
+{
+    MotionMatch best;
+    const std::vector<std::string> query_words = motion_words(query);
+    auto consider = [&](const std::string &field, const char *kind, int exact_score) {
+        const std::string normalized = motion_search_text(field);
+        if (normalized.empty()) return;
+        MotionMatch match;
+        if (normalized == query) {
+            match = { exact_score, kind };
+        } else {
+            int overlap = 0;
+            const std::vector<std::string> field_words = motion_words(normalized);
+            for (const std::string &word : query_words) {
+                if (motion_word_in(field_words, word.c_str())) overlap++;
+            }
+            /* Keep every related result below the confirmation threshold. */
+            if (overlap > 0) match = { std::min(40, 5 + overlap * 5), "related" };
+        }
+        if (match.score > best.score) best = match;
+    };
+    for (const std::string &name : names) consider(name, "name", 100);
+    for (const std::string &keyword : keywords) consider(keyword, "keyword", 90);
+    consider(description, "related", 40);
+    return best;
+}
+
+std::vector<std::string> builtin_motion_names(const char *name)
+{
+    std::vector<std::string> names = { name };
+    struct Aliases { const char *name; const char *aliases[4]; };
+    static constexpr Aliases kAliases[] = {
+        { "stanford", { "walk", "walking", "trot", nullptr } },
+        { "advance", { "forward", "walk forward", "go forward", nullptr } },
+        { "back", { "backward", "walk backward", "go back", nullptr } },
+        { "left", { "strafe left", nullptr, nullptr, nullptr } },
+        { "right", { "strafe right", nullptr, nullptr, nullptr } },
+        { "none", { "stop", "halt", "stop moving", "stop walking" } },
+        { "init", { "stand", "stand up", "neutral pose", nullptr } },
+        { "step", { "march", "march in place", nullptr, nullptr } },
+    };
+    for (const Aliases &entry : kAliases) {
+        if (std::strcmp(name, entry.name) != 0) continue;
+        for (const char *alias : entry.aliases) {
+            if (alias) names.emplace_back(alias);
+        }
+        break;
+    }
+    return names;
+}
+
+Reply robot_discover_motion(const cJSON *args)
+{
+    const char *requested = str(args, "query");
+    if (!requested) return { "Error: 'query' is required; pass the requested motion or posture.", true };
+    const std::vector<std::string> raw_words = motion_words(requested);
+    const bool negated = motion_word_in(raw_words, "not") || motion_word_in(raw_words, "no") ||
+        motion_word_in(raw_words, "never") || motion_word_in(raw_words, "dont") ||
+        motion_word_in(raw_words, "don");
+    const bool compound = motion_word_in(raw_words, "and") || motion_word_in(raw_words, "then") ||
+        motion_word_in(raw_words, "plus") || motion_word_in(raw_words, "or");
+    if (negated || compound || strlen(requested) > 120) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", true);
+        cJSON_AddBoolToObject(o, "available", false);
+        cJSON_AddStringToObject(o, "status", "invalid_request");
+        cJSON_AddStringToObject(o, "next",
+            negated
+                ? "This is a negated request. Do not execute or discover a substitute motion."
+                : compound
+                    ? "The request contains multiple or alternative motions. Ask the user to choose one motion before discovery."
+                    : "The query is too long. Pass one short motion name or posture.");
+        return { print_and_free(o), false };
+    }
+    std::vector<std::string> query_words;
+    for (const std::string &word : raw_words) {
+        if (!motion_query_ignored(word) && !motion_word_in(query_words, word.c_str())) {
+            query_words.push_back(word);
+        }
+    }
+    std::string query;
+    for (const std::string &word : query_words) {
+        if (!query.empty()) query += ' ';
+        query += word;
+    }
+    if (query.empty()) return { "Error: 'query' must contain a motion name or description.", true };
+
+    struct Result {
+        int score;
+        cJSON *json;
+    };
+    std::vector<Result> results;
+    for (int k = 0; k < mpx_robot_gait_name_count(); k++) {
+        const char *name = mpx_robot_gait_name_at(k);
+        if (!name) continue;
+        const MotionMatch match = motion_match(query, builtin_motion_names(name), {}, "");
+        if (match.score == 0) continue;
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "source", "built_in");
+        cJSON_AddStringToObject(item, "name", name);
+        cJSON_AddStringToObject(item, "match", match.kind);
+        cJSON *invoke = cJSON_AddObjectToObject(item, "invoke");
+        cJSON_AddStringToObject(invoke, "tool", "robot_move");
+        cJSON_AddStringToObject(invoke, "movement", name);
+        results.push_back({ match.score, item });
+    }
+    for (const skills::Entry &e : skills::all()) {
+        if (!e.valid) continue;
+        std::vector<std::string> names = { e.slug, e.title };
+        if (!e.provides_gait.empty()) names.push_back(e.provides_gait);
+        const MotionMatch match = motion_match(query, names, e.keywords, e.description);
+        if (match.score == 0) continue;
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "source", "skill");
+        cJSON_AddStringToObject(item, "id", e.slug.c_str());
+        cJSON_AddStringToObject(item, "file", e.file.c_str());
+        cJSON_AddStringToObject(item, "title", e.title.c_str());
+        if (!e.description.empty()) cJSON_AddStringToObject(item, "description", e.description.c_str());
+        cJSON_AddStringToObject(item, "match", match.kind);
+        add_skill_invoke(item, e);
+        results.push_back({ match.score, item });
+    }
+    std::stable_sort(results.begin(), results.end(), [](const Result &a, const Result &b) {
+        return a.score > b.score;
+    });
+
+    int best_confirmed_score = 0;
+    int builtin_count = 0;
+    int skill_count = 0;
+    Result *selected = nullptr;
+    for (Result &result : results) {
+        const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(result.json, "match"));
+        if (!kind || std::strcmp(kind, "related") == 0) continue;
+        if (best_confirmed_score == 0) best_confirmed_score = result.score;
+        if (result.score != best_confirmed_score) continue;
+        const char *source = cJSON_GetStringValue(cJSON_GetObjectItem(result.json, "source"));
+        if (source && std::strcmp(source, "built_in") == 0) {
+            builtin_count++;
+            selected = &result;
+        }
+    }
+    /* Built-ins take precedence over same-scoring skill metadata. */
+    if (builtin_count == 0) {
+        for (Result &result : results) {
+            const char *kind = cJSON_GetStringValue(cJSON_GetObjectItem(result.json, "match"));
+            if (!kind || std::strcmp(kind, "related") == 0 ||
+                result.score != best_confirmed_score) continue;
+            skill_count++;
+            selected = &result;
+        }
+    }
+    const bool available = selected &&
+        (builtin_count == 1 || (builtin_count == 0 && skill_count == 1));
+    const bool ambiguous = builtin_count > 1 || (builtin_count == 0 && skill_count > 1);
+
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", true);
+    cJSON_AddStringToObject(o, "query", requested);
+    cJSON_AddStringToObject(o, "normalized_query", query.c_str());
+    cJSON_AddStringToObject(o, "status", available ? "confirmed" :
+        ambiguous ? "ambiguous" : results.empty() ? "unavailable" : "related_only");
+    cJSON_AddBoolToObject(o, "available", available);
+    cJSON *matches = cJSON_AddArrayToObject(o, "matches");
+    const size_t count = std::min<size_t>(results.size(), 5);
+    for (size_t i = 0; i < count; i++) {
+        if (available && results[i].json == selected->json) {
+            cJSON_AddBoolToObject(results[i].json, "selected", true);
+        }
+        cJSON_AddItemToArray(matches, results[i].json);
+    }
+    for (size_t i = count; i < results.size(); i++) cJSON_Delete(results[i].json);
+    cJSON_AddStringToObject(o, "next", available
+        ? "Execute only the selected match's invoke object exactly. Do not also change gait configuration."
+        : ambiguous
+            ? "Multiple motions match equally. Ask the user to choose; do not execute any match."
+            : !results.empty()
+                ? "No exact action is confirmed. Describe a related match only as an option, never as the requested action; do not execute it without explicit user confirmation."
+                : "Tell the user the requested motion is unavailable. Do not perform or suggest a different motion unless the user explicitly asks for alternatives. Never imitate a named motion with robot_set_config or robot_pose.");
+    return { print_and_free(o), false };
+}
+
 Reply drive_reply(float f, float s, float t, int duration)
 {
     mpx_robot_drive_for(f, s, t, (uint32_t)duration);
@@ -168,8 +444,29 @@ Reply robot_move(const cJSON *args)
         cJSON_AddStringToObject(o, "movement", movement);
         if (why) {
             cJSON_AddStringToObject(o, "error", why);
+            if (std::strcmp(why, "no such movement") == 0) {
+                cJSON_AddStringToObject(o, "error_code", "movement_unavailable");
+                cJSON_AddStringToObject(
+                    o, "user_response",
+                    "Say that the requested movement is not available on this robot. "
+                    "Do not perform or suggest a different motion unless the user "
+                    "explicitly asks for alternatives.");
+                cJSON *available = cJSON_AddArrayToObject(o, "available_movements");
+                add_available_movements(available);
+            } else {
+                cJSON_AddStringToObject(
+                    o, "user_response",
+                    "Tell the user that the requested movement could not start. "
+                    "Do not claim that it ran or substitute another motion.");
+            }
         } else {
             cJSON_AddStringToObject(o, "skill", slug.c_str());
+            cJSON_AddStringToObject(o, "status", "running");
+            cJSON_AddBoolToObject(o, "running", true);
+            cJSON_AddBoolToObject(o, "finished", false);
+            cJSON_AddStringToObject(o, "user_response",
+                "Say that the requested skill-backed movement has started. "
+                "Do not claim that it has finished.");
         }
         return { print_and_free(o), false };
     }
@@ -200,6 +497,29 @@ Reply robot_pose(const cJSON *args)
     cJSON_AddNumberToObject(o, "roll", roll);
     cJSON_AddNumberToObject(o, "pitch", pitch);
     cJSON_AddNumberToObject(o, "yaw", yaw);
+    return { print_and_free(o), false };
+}
+
+Reply robot_learn_intent(const cJSON *args)
+{
+    const char *phrase = str(args, "phrase");
+    const char *tool = str(args, "tool");
+    const cJSON *action = args ? cJSON_GetObjectItem(args, "args") : nullptr;
+    const esp_err_t err = intent_cache::save_explicit(phrase, tool, action);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", err == ESP_OK);
+    if (err != ESP_OK) {
+        cJSON_AddStringToObject(o, "error", esp_err_to_name(err));
+        cJSON_AddStringToObject(o, "user_response", err == ESP_ERR_INVALID_STATE
+            ? "Say that intent learning is disabled in AI settings."
+            : "Say that the alias needs a short phrase and valid motion, pose, or installed-skill arguments.");
+    } else {
+        cJSON_AddStringToObject(o, "phrase", phrase);
+        cJSON_AddStringToObject(o, "tool", tool);
+        cJSON_AddItemToObject(o, "args", cJSON_Duplicate(action, true));
+        cJSON_AddStringToObject(o, "user_response",
+            "Confirm briefly that the custom action name was saved. The mapping is editable in Files.");
+    }
     return { print_and_free(o), false };
 }
 
@@ -254,18 +574,7 @@ Reply robot_get_state(const cJSON *)
         }
     }
     cJSON *moves = cJSON_AddArrayToObject(o, "movements");
-    for (int k = 0; k < mpx_robot_gait_name_count(); k++) {
-        if (const char *name = mpx_robot_gait_name_at(k)) {
-            if (std::strcmp(name, "none") != 0) {
-                cJSON_AddItemToArray(moves, cJSON_CreateString(name));
-            }
-        }
-    }
-    for (const skills::Entry &e : skills::all()) {
-        if (!e.provides_gait.empty()) {
-            cJSON_AddItemToArray(moves, cJSON_CreateString(e.provides_gait.c_str()));
-        }
-    }
+    add_available_movements(moves);
     return { print_and_free(o), false };
 }
 
@@ -468,6 +777,46 @@ Reply display_set_brightness(const cJSON *args)
 
 /* ── skills ──────────────────────────────────────────────────────────── */
 
+struct SkillLookup {
+    std::optional<skills::Entry> entry;
+    bool ambiguous = false;
+};
+
+SkillLookup lookup_skill(const char *skill)
+{
+    SkillLookup result;
+    const std::string path = skill[0] == '/' ? skill : std::string("/") + skill;
+    if ((result.entry = skills::by_file(path.c_str()))) return result;
+    for (const skills::Entry &e : skills::all()) {
+        if (e.slug != skill) continue;
+        if (result.entry) {
+            result.entry.reset();
+            result.ambiguous = true;
+            return result;
+        }
+        result.entry = e;
+    }
+    return result;
+}
+
+void add_skill_invoke(cJSON *object, const skills::Entry &e)
+{
+    if (!e.valid) return;
+    cJSON *invoke = cJSON_AddObjectToObject(object, "invoke");
+    std::optional<skills::Entry> unique;
+    if (!e.provides_gait.empty()) unique = skills::by_gait(e.provides_gait.c_str());
+    const bool named_movement = !e.provides_gait.empty() &&
+        !is_builtin_movement(e.provides_gait) && unique && unique->file == e.file;
+    if (named_movement) {
+        cJSON_AddStringToObject(invoke, "tool", "robot_move");
+        cJSON_AddStringToObject(invoke, "movement", e.provides_gait.c_str());
+    } else {
+        /* Exact file identity avoids duplicate slugs and built-in gait shadows. */
+        cJSON_AddStringToObject(invoke, "tool", "mpx_run_skill");
+        cJSON_AddStringToObject(invoke, "skill", e.file.c_str());
+    }
+}
+
 Reply mpx_list_skills(const cJSON *)
 {
     cJSON *o = cJSON_CreateObject();
@@ -481,16 +830,73 @@ Reply mpx_list_skills(const cJSON *)
     cJSON *arr = cJSON_AddArrayToObject(o, "skills");
     for (const skills::Entry &e : skills::all()) {
         cJSON *s = cJSON_CreateObject();
+        cJSON_AddStringToObject(s, "id", e.slug.c_str());
+        cJSON_AddStringToObject(s, "name", e.slug.c_str());  // legacy clients
         cJSON_AddStringToObject(s, "file", e.file.c_str() + (e.file[0] == '/' ? 1 : 0));
-        cJSON_AddStringToObject(s, "name", e.slug.c_str());
+        cJSON_AddStringToObject(s, "title", e.title.c_str());
+        cJSON *keywords = cJSON_AddArrayToObject(s, "keywords");
+        for (const std::string &keyword : e.keywords) {
+            cJSON_AddItemToArray(keywords, cJSON_CreateString(keyword.c_str()));
+        }
+        cJSON_AddStringToObject(s, "kind", e.provides_gait.empty() ? "program" : "movement");
+        cJSON_AddBoolToObject(s, "runnable", e.valid);
+        if (!e.valid) cJSON_AddStringToObject(s, "error", e.error.c_str());
         cJSON_AddNumberToObject(s, "abi", e.abi);
         cJSON_AddBoolToObject(s, "autorun", e.autorun);
         cJSON_AddBoolToObject(s, "behaviour", e.behaviour);
         if (!e.provides_gait.empty()) {
             cJSON_AddStringToObject(s, "provides_movement", e.provides_gait.c_str());
         }
+        add_skill_invoke(s, e);
         cJSON_AddItemToArray(arr, s);
     }
+    return { print_and_free(o), false };
+}
+
+Reply mpx_skill_info(const cJSON *args)
+{
+    const char *skill = str(args, "skill");
+    if (!skill) {
+        return { "Error: 'skill' is required. Use an exact id or file from "
+                 "mpx_list_skills.", true };
+    }
+    const SkillLookup lookup = lookup_skill(skill);
+    const std::optional<skills::Entry> &installed = lookup.entry;
+    if (!installed) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", false);
+        cJSON_AddStringToObject(o, "error", lookup.ambiguous ? "skill_ambiguous" : "skill_not_installed");
+        cJSON_AddStringToObject(o, "skill", skill);
+        cJSON_AddStringToObject(
+            o, "user_response",
+            lookup.ambiguous
+                ? "The skill id is ambiguous. Use the exact file from mpx_list_skills."
+                : "Say that the requested skill is not installed. Do not invent a filename "
+                  "or substitute another skill.");
+        return { print_and_free(o), false };
+    }
+
+    const skills::Entry &e = *installed;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", true);
+    cJSON_AddStringToObject(o, "id", e.slug.c_str());
+    cJSON_AddStringToObject(o, "file", e.file.c_str() + (e.file[0] == '/' ? 1 : 0));
+    cJSON_AddStringToObject(o, "title", e.title.c_str());
+    cJSON_AddStringToObject(o, "description", e.description.c_str());
+    cJSON *keywords = cJSON_AddArrayToObject(o, "keywords");
+    for (const std::string &keyword : e.keywords) {
+        cJSON_AddItemToArray(keywords, cJSON_CreateString(keyword.c_str()));
+    }
+    cJSON_AddStringToObject(o, "kind", e.provides_gait.empty() ? "program" : "movement");
+    cJSON_AddBoolToObject(o, "runnable", e.valid);
+    if (!e.valid) cJSON_AddStringToObject(o, "error", e.error.c_str());
+    cJSON_AddNumberToObject(o, "abi", e.abi);
+    cJSON_AddBoolToObject(o, "autorun", e.autorun);
+    cJSON_AddBoolToObject(o, "behaviour", e.behaviour);
+    if (!e.provides_gait.empty()) {
+        cJSON_AddStringToObject(o, "provides_movement", e.provides_gait.c_str());
+    }
+    add_skill_invoke(o, e);
     return { print_and_free(o), false };
 }
 
@@ -498,8 +904,35 @@ Reply mpx_run_skill(const cJSON *args)
 {
     const char *skill = str(args, "skill");
     if (!skill) {
-        return { "Error: 'skill' is required. Call mpx_list_skills for the installed "
-                 "file names.", true };
+        return { "Error: 'skill' is required. Call mpx_list_skills and use an exact "
+                 "installed id or file.", true };
+    }
+    const SkillLookup lookup = lookup_skill(skill);
+    const std::optional<skills::Entry> &installed = lookup.entry;
+    if (!installed || !installed->valid) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", false);
+        const char *error = lookup.ambiguous ? "skill_ambiguous" :
+            (installed ? "skill_unavailable" : "skill_not_installed");
+        cJSON_AddStringToObject(o, "error", error);
+        cJSON_AddStringToObject(o, "skill", skill);
+        cJSON_AddStringToObject(
+            o, "user_response",
+            lookup.ambiguous
+                ? "The skill id is ambiguous. Use the exact file from mpx_list_skills."
+                : installed
+                    ? "Say that the installed skill is unavailable or invalid. Do not invent "
+                      "a filename, run a different skill, or suggest a substitute unless "
+                      "explicitly asked."
+                    : "Say that the requested skill is not installed. Do not invent a filename, "
+                      "run a different skill, or suggest a substitute unless explicitly asked.");
+        cJSON_AddStringToObject(
+            o, "next",
+            lookup.ambiguous
+                ? "Ask for clarification or use the exact file from mpx_list_skills."
+                : "Report the failure naturally. Do not claim success, retry another skill, "
+                  "or perform a substitute motion.");
+        return { print_and_free(o), false };
     }
     if (mpx_robot_pi_in_control()) return pi_refuses();
     const char *params = str(args, "params");
@@ -511,35 +944,66 @@ Reply mpx_run_skill(const cJSON *args)
     cJSON *o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "ok", why == nullptr);
     if (why) {
+        cJSON_AddStringToObject(o, "status", "failed_to_start");
         cJSON_AddStringToObject(o, "skill", skill);
         cJSON_AddStringToObject(o, "error", why);
+        cJSON_AddBoolToObject(o, "running", false);
+        cJSON_AddBoolToObject(o, "finished", false);
+        cJSON_AddStringToObject(
+            o, "user_response",
+            "Tell the user that the requested skill could not start. Do not claim "
+            "it ran or substitute another skill unless alternatives were requested.");
         if (network::skill_running()) {
-            cJSON_AddStringToObject(o, "running", network::skill_running_name());
+            cJSON_AddStringToObject(o, "active_skill", network::skill_running_name());
         }
     } else {
-        cJSON_AddStringToObject(o, "started", resolved.c_str());
-        /* Stay inside the run. The skill has the robot to itself (voice is
-         * held, so no voice trigger and no voice turn), and letting the tool
-         * return at once would send the model a result while the skill is
-         * still moving, inviting a second tool call into a robot that is
-         * busy -- and another LLM request behind it. Blocking here means the
-         * next model turn starts only after the skill is done.
-         *
-         * 90 s: the sandbox's own per-run watchdog is 60 s, so this is the
-         * watchdog's decision, not ours -- a skill that runs past it is
-         * already being killed. mpx_stop_skill from another turn still
-         * works, and gives the semaphore. */
-        const bool finished = network::skill_wait(90000);
-        cJSON_AddBoolToObject(o, "finished", finished);
-        if (!finished && network::skill_running()) {
-            cJSON_AddStringToObject(o, "still_running",
-                                    network::skill_running_name());
-            cJSON_AddStringToObject(
-                o, "note",
-                "The skill is still running. It has the robot and the "
-                "microphone, so do not start another one; call "
-                "mpx_stop_skill to stop it, or wait and ask again.");
-        }
+        /* The MCP gateway applies a shorter tool deadline than many dances.
+         * Return a truthful started/running result immediately; blocking here
+         * made the gateway improvise an apology while the robot was dancing. */
+        cJSON_AddStringToObject(o, "status", "running");
+        cJSON_AddStringToObject(o, "skill", resolved.c_str());
+        cJSON_AddStringToObject(o, "started", resolved.c_str());  // legacy clients
+        cJSON_AddBoolToObject(o, "running", true);
+        cJSON_AddBoolToObject(o, "finished", false);
+        cJSON_AddBoolToObject(o, "async", true);
+        cJSON_AddStringToObject(
+            o, "user_response",
+            "Say that the requested skill has started. It is ongoing, not failed; "
+            "do not claim that it has finished.");
+        cJSON_AddStringToObject(
+            o, "next",
+            "No further tool call is required to start it. Use mpx_skill_status "
+            "only when completion state is needed; do not start a substitute.");
+    }
+    return { print_and_free(o), false };
+}
+
+Reply mpx_skill_status(const cJSON *)
+{
+    const bool running = network::skill_running();
+    const int code = network::skill_last_result();
+    const bool stopped = !running && code >= 0 && network::skill_stop_requested();
+    const bool succeeded = !running && !stopped &&
+        code == static_cast<int>(wasm::SandboxResult::Success);
+    const char *status = running ? "running" : stopped ? "stopped" :
+        succeeded ? "succeeded" : code >= 0 ? "failed" : "idle";
+    const char *name = running ? network::skill_running_name() : network::skill_last_name();
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", true);
+    cJSON_AddStringToObject(o, "status", status);
+    cJSON_AddBoolToObject(o, "running", running);
+    cJSON_AddBoolToObject(o, "finished", !running && code >= 0);
+    cJSON_AddBoolToObject(o, "succeeded", succeeded);
+    if (name && name[0]) cJSON_AddStringToObject(o, "skill", name);
+    if (!running && code >= 0) {
+        cJSON_AddNumberToObject(o, "result_code", code);
+        cJSON_AddStringToObject(o, "user_response", succeeded
+            ? "Say that the skill finished successfully."
+            : stopped ? "Say that the skill was stopped."
+                      : "Say that the skill failed; do not claim it is still running or succeeded.");
+    } else if (running) {
+        cJSON_AddStringToObject(o, "user_response",
+            "Say that the skill is still running. Do not describe it as failed or finished.");
     }
     return { print_and_free(o), false };
 }
@@ -623,18 +1087,38 @@ Reply speaker_set_volume(const cJSON *args)
 /* ── the table ───────────────────────────────────────────────────────── */
 
 const Tool kTools[] = {
+    { "robot_discover_motion", kGroupRobot,
+      "Discover whether a requested motion or posture exists as a built-in "
+      "movement or installed skill, without moving the robot. Search before "
+      "any named motion unless an intent-cache invoke already matches. Act "
+      "only when available is true, using the selected invoke object. Related "
+      "or ambiguous matches require user confirmation. Never substitute gait "
+      "configuration or a body pose.",
+      "Find motion in built-ins/skills before acting. Read-only. Act only if "
+      "available=true; use selected invoke. Never imitate with config/pose.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"query\":{\"type\":\"string\",\"maxLength\":120,\"description\":"
+      "\"Requested motion or posture, such as 'sit', 'moonwalk' or 'backflip'.\"}},"
+      "\"required\":[\"query\"]}",
+      robot_discover_motion },
     { "robot_move", kGroupRobot,
-      "Make the robot walk, turn, or perform a named movement. Directions are "
+      "Make the robot walk, turn, or perform a named movement. For a named "
+      "motion, call robot_discover_motion first unless a matching intent-cache "
+      "invoke was supplied; use the discovered invocation exactly. Directions are "
       "from the robot's perspective. For every turn, omit movement and use "
       "analog turn: 0.5 for a normal left turn, -0.5 for a normal right turn. "
       "This selects the smooth stanford gait; do not use named turnL/turnR. "
       "Positive strafe is left, negative is right. Continuous moves stop in "
       "the neutral stand after duration_ms (default 3000); set duration_ms "
-      "to 0 only when the move should hold until another robot_move call.",
-      nullptr,
+      "to 0 only when the move should hold until another robot_move call. "
+      "If a requested movement is unavailable, say so; never perform or suggest "
+      "a different motion unless the user explicitly asks for alternatives.",
+      "Run a confirmed discovery invoke or analog drive. Turns: omit movement "
+      "and use turn +/-0.5. If a movement is unavailable, tell the "
+      "user; never substitute or suggest another motion unless explicitly asked.",
       "{\"type\":\"object\",\"properties\":{"
       "\"movement\":{\"type\":\"string\",\"description\":"
-      "\"A non-turning name from robot_get_state.movements: left/right strafe, lookleft/lookright look, advance, stanford, lookup, twerk, backflip (the safe one with the screen). Do not use turnL/turnR; omit movement and use turn instead.\"},"
+      "\"A confirmed built-in or skill movement name returned by robot_discover_motion. Do not use turnL/turnR; omit movement and use turn instead.\"},"
       "\"forward\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":1},"
       "\"strafe\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":1,"
       "\"description\":\"Robot's left is positive; robot's right is negative.\"},"
@@ -661,6 +1145,19 @@ const Tool kTools[] = {
       "\"speed_dps\":{\"type\":\"number\",\"minimum\":0,\"description\":"
       "\"Degrees per second. 0 snaps instantly.\"}}}",
       robot_pose },
+    { "robot_learn_intent", kGroupRobot,
+      "Save a custom action name ONLY when the user explicitly asks to create, "
+      "remember, or alias an action. Map their phrase to robot_move, robot_pose, "
+      "or mpx_run_skill and exact arguments already established in the conversation. "
+      "Never invent an alias for an ordinary motion request; use robot_discover_motion "
+      "for that. Saved mappings appear in matching tool descriptions and Files.",
+      "Save an explicit user-defined motion/pose/skill alias to the editable intent cache.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"phrase\":{\"type\":\"string\",\"description\":\"Short user phrase, such as sit down\"},"
+      "\"tool\":{\"type\":\"string\",\"enum\":[\"robot_move\",\"robot_pose\",\"mpx_run_skill\"]},"
+      "\"args\":{\"type\":\"object\",\"description\":\"Exact arguments for the selected tool\"}},"
+      "\"required\":[\"phrase\",\"tool\",\"args\"]}",
+      robot_learn_intent },
     { "robot_get_state", kGroupRobot,
       "Read what the robot is doing: the current movement, gait settings, an "
       "IMU sample, the hottest servo, and every movement name that can be "
@@ -669,10 +1166,13 @@ const Tool kTools[] = {
       "{\"type\":\"object\",\"properties\":{}}",
       robot_get_state },
     { "robot_set_config", kGroupRobot,
-      "Change how the robot walks and persist it. Every field is optional; "
-      "omitted fields keep their current value. Read robot_get_state first so "
-      "you are changing from what is actually set.",
-      nullptr,
+      "Tune numeric gait settings only when the user explicitly asks to change "
+      "those settings. This never performs a named motion or posture: height 0 "
+      "does not mean sit. For sit, lie, dance, or any other action, use "
+      "robot_discover_motion. Every field is optional; omitted fields keep their "
+      "current value. Read robot_get_state first.",
+      "Only explicit numeric gait tuning. Never perform/imitate sit, lie, dance "
+      "or another motion; height 0 is not sit. Discover named motions first.",
       "{\"type\":\"object\",\"properties\":{"
       "\"period\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,"
       "\"description\":\"Gait period in ms per phase. Lower is faster.\"},"
@@ -759,23 +1259,46 @@ const Tool kTools[] = {
       display_set_brightness },
 #endif
     { "mpx_list_skills", kGroupSkill,
-      "List the WebAssembly robot skills installed on this device, which one is "
-      "running, and any extra movement names they add for robot_move. **Do not "
-      "guess skill names.**",
-      nullptr,
+      "List installed WebAssembly skills concisely with exact ids, titles, keywords, "
+      "and structured invocation. Match requests semantically, then use invoke "
+      "exactly. Call mpx_skill_info to read a full description. Never invent a "
+      ".wasm file or substitute when nothing matches.",
+      "List installed WASM skills with ids, titles, keywords and invoke objects. "
+      "Use mpx_skill_info for full descriptions; never invent {action}.wasm or "
+      "substitute another skill.",
       "{\"type\":\"object\",\"properties\":{}}",
       mpx_list_skills },
-    { "mpx_run_skill", kGroupSkill,
-      "Run an installed robot skill by file name. Only one runs at a time, and "
-      "voice is paused while it runs. This call returns when the skill has "
-      "finished. Get names from mpx_list_skills first.",
+    { "mpx_skill_info", kGroupSkill,
+      "Read one installed WebAssembly skill's full description, keywords, metadata "
+      "and exact invocation. Use an exact id or file from mpx_list_skills; do not "
+      "guess a filename.",
       nullptr,
       "{\"type\":\"object\",\"properties\":{"
-      "\"skill\":{\"type\":\"string\",\"description\":\"File name, e.g. moonwalk.wasm\"},"
+      "\"skill\":{\"type\":\"string\",\"description\":\"Exact installed id or file returned by mpx_list_skills\"}},"
+      "\"required\":[\"skill\"]}",
+      mpx_skill_info },
+    { "mpx_run_skill", kGroupSkill,
+      "Run an installed WebAssembly program by exact id or file returned by "
+      "mpx_list_skills. When invoked by discovery, use its invoke object exactly; "
+      "robot_move is correct only when invoke.tool specifies it. Starts "
+      "asynchronously and returns status=running before completion; use "
+      "mpx_skill_status if completion state is needed. Only one skill runs at a time. Never construct "
+      "{action}.wasm. Unknown skills are refused without substitution.",
+      "Run an exact id/file from mpx_list_skills. Follow discovery's invoke "
+      "exactly. Never invent {action}.wasm or substitute an unavailable skill.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"skill\":{\"type\":\"string\",\"description\":\"Exact installed id or file returned by mpx_list_skills\"},"
       "\"params\":{\"type\":\"string\",\"description\":"
       "\"Optional name=value;name=value string the skill can read.\"}},"
       "\"required\":[\"skill\"]}",
       mpx_run_skill },
+    { "mpx_skill_status", kGroupSkill,
+      "Report whether the last or current WebAssembly skill is running, "
+      "succeeded, stopped, or failed, with its result code. Use after "
+      "mpx_run_skill only when completion state is needed; running is not failure.",
+      "Check current/last skill: running, succeeded, stopped, or failed. Running is not failure.",
+      "{\"type\":\"object\",\"properties\":{}}",
+      mpx_skill_status },
     { "mpx_stop_skill", kGroupSkill,
       "Stop the running robot skill. Cooperative: the skill gets to clean up, so "
       "the robot settles rather than dropping.",
@@ -848,11 +1371,25 @@ const char *claw_description(const Tool &t)
     return t.brief ? t.brief : t.description;
 }
 
-cJSON *descriptor(const Tool &t)
+cJSON *descriptor(const Tool &t, bool include_intent_hints)
 {
     cJSON *tool = cJSON_CreateObject();
     cJSON_AddStringToObject(tool, "name", t.name);
-    cJSON_AddStringToObject(tool, "description", t.description);
+    std::string description = t.description;
+    if (include_intent_hints &&
+        (std::strcmp(t.name, "robot_move") == 0 ||
+         std::strcmp(t.name, "robot_pose") == 0 ||
+         std::strcmp(t.name, "mpx_run_skill") == 0)) {
+        const std::string hints = intent_cache::tool_hints(t.name);
+        if (!hints.empty()) {
+            description += "\nLearned intent shortcuts from successful earlier runs. "
+                           "When the user's request matches a phrase, invoke this tool "
+                           "directly with its exact arguments; do not repeat discovery. "
+                           "If rejected, use normal discovery:\n";
+            description += hints;
+        }
+    }
+    cJSON_AddStringToObject(tool, "description", description.c_str());
     cJSON *schema = cJSON_Parse(t.schema);
     cJSON_AddItemToObject(tool, "inputSchema",
                           schema ? schema : cJSON_Parse("{\"type\":\"object\",\"properties\":{}}"));

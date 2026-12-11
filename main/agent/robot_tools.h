@@ -56,8 +56,10 @@ const Tool *find(const char *name);
 /** The description ESP-Claw gets: brief when set, else description. */
 const char *claw_description(const Tool &t);
 
-/** MCP-style descriptor: {"name","description","inputSchema"}. Caller frees. */
-cJSON *descriptor(const Tool &t);
+/** MCP-style descriptor: {"name","description","inputSchema"}. Caller frees.
+ * include_intent_hints adds learned mappings for the remote MCP model; the
+ * on-device agent instead receives per-request matching hints. */
+cJSON *descriptor(const Tool &t, bool include_intent_hints = false);
 
 /** Run a tool on parsed arguments (nullptr = none). */
 Reply run(const Tool &t, const cJSON *args);

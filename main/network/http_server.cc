@@ -49,8 +49,14 @@
 #include "util/sys_monitor.h"
 #include "util/trace_ring.h"
 #include "voice/voice_glue.h"
+#if CONFIG_APP_VOICE_ENABLE
+#include "voice/voice_tools.h"
+#endif
 #include "wasm/registry.h"
 #include "wasm/wasm_sandbox.h"
+#if CONFIG_APP_AGENT_ENABLE
+#include "agent/intent_cache.h"
+#endif
 
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
@@ -365,6 +371,8 @@ static volatile bool s_skill_stop_requested = false;
 // Name of the skill running now, for GET /v1/skills/status. A fixed buffer
 // rather than std::string because the run task and httpd both touch it.
 static char s_skill_name[64] = "";
+// Retained after completion so status can distinguish success from failure.
+static char s_skill_last_name[64] = "";
 // Canonical path protects the active file even when its manifest slug changes.
 static char s_skill_path[320] = "";
 /* Given when a run ends, for skill_wait(). Binary rather than a task
@@ -415,6 +423,9 @@ static void skill_run_task(void *arg)
     }
     s_skill_last_result = static_cast<int>(result);
     voice_glue::release("skill");
+#if CONFIG_APP_VOICE_ENABLE
+    voice_tools::notify_skill_result(a->name.c_str(), static_cast<int>(result));
+#endif
     ESP_LOGI(TAG, "Skill '%s' completed with result=%d",
              a->name.c_str(), static_cast<int>(result));
     delete a;
@@ -453,6 +464,8 @@ static const char *start_skill_async(const std::string &path,
     s_skill_stop_requested = false;
     std::strncpy(s_skill_name, name.c_str(), sizeof(s_skill_name) - 1);
     s_skill_name[sizeof(s_skill_name) - 1] = 0;
+    std::strncpy(s_skill_last_name, name.c_str(), sizeof(s_skill_last_name) - 1);
+    s_skill_last_name[sizeof(s_skill_last_name) - 1] = 0;
     std::strncpy(s_skill_path, path.c_str(), sizeof(s_skill_path) - 1);
     s_skill_path[sizeof(s_skill_path) - 1] = 0;
 
@@ -544,6 +557,9 @@ const char *skill_start_for_movement(const char *movement, std::string *resolved
 bool skill_running() { return s_skill_running; }
 
 const char *skill_running_name() { return s_skill_running ? s_skill_name : ""; }
+const char *skill_last_name() { return s_skill_last_name; }
+int skill_last_result() { return s_skill_last_result; }
+bool skill_stop_requested() { return s_skill_stop_requested; }
 
 void skill_stop()
 {
@@ -965,7 +981,20 @@ static esp_err_t api_fs_write(httpd_req_t *req)
     }
 
     const char *why = nullptr;
-    if (!fs::write_file(file_path.c_str(), content.data(), content.size(), &why)) {
+    bool written = false;
+#if CONFIG_APP_AGENT_ENABLE
+    if (file_path == "/agent/intent_cache.json") {
+        const esp_err_t err = intent_cache::replace_user_content(content);
+        if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_send(req, "invalid intent cache: need an object with an intents array", -1);
+            return ESP_OK;
+        }
+        if (err != ESP_OK) return reply_write_failed(req, esp_err_to_name(err));
+        written = true;
+    }
+#endif
+    if (!written && !fs::write_file(file_path.c_str(), content.data(), content.size(), &why)) {
         return reply_write_failed(req, why);
     }
     if (file_path.size() >= 5) {
@@ -974,7 +1003,7 @@ static esp_err_t api_fs_write(httpd_req_t *req)
     }
 
     std::string resp = "{\"ok\":true,\"p\":\"" + json_escape(file_path)
-                     + "\",\"s\":" + std::to_string(content.size()) + "}";
+                     + "\",\"s\":" + std::to_string(fs::file_size(file_path.c_str())) + "}";
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp.c_str(), resp.size());
     return ESP_OK;

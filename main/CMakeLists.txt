@@ -65,6 +65,7 @@ set(sources
     # tool table exist in every build (the voice server's MCP and /v1/ai use
     # them); agent_runtime.cc compiles to stubs when the agent is off.
     "agent/agent_config.cc"
+    "agent/intent_cache.cc"
     "agent/robot_tools.cc"
     "agent/agent_runtime.cc"
 )

@@ -28,8 +28,10 @@
  * then their plaintext is erased. Invalid files stay visible for deletion but
  * cannot provide movements or run. Rescan after install/delete; it is not free.
  *
- * Only `provides_gait` is acted on in this firmware so far (POST
- * /v1/robot/gait starts the skill). `autorun` and `on` are parsed and
+ * `provides_gait` adds a movement name (POST /v1/robot/gait starts the
+ * skill). Title, description (or summary/desc/readme) and keywords from
+ * tags/aliases/triggers make the installed catalog useful to an LLM without
+ * guessing filenames. `autorun` and `on` are parsed and
  * reported but not yet wired to anything -- see .cursor/PORT_NOTES.md.
  */
 namespace skills {
@@ -37,6 +39,9 @@ namespace skills {
 struct Entry {
     std::string file;          /**< "/moonwalk.wasm"                       */
     std::string slug;          /**< "moonwalk"                             */
+    std::string title;         /**< human-readable manifest title            */
+    std::string description;   /**< concise capability description           */
+    std::vector<std::string> keywords; /**< tags/aliases/triggers for matching */
     std::string provides_gait; /**< movement name it registers, or empty   */
     std::vector<std::string> on;  /**< event names that should run it      */
     int  abi       = 0;

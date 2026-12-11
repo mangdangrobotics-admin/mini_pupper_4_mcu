@@ -28,6 +28,9 @@ const char *skill_start_for_movement(const char *movement, std::string *resolved
 
 bool        skill_running();
 const char *skill_running_name();   /*!< "" when none */
+const char *skill_last_name();      /*!< last started skill; "" before first run */
+int         skill_last_result();    /*!< wasm::SandboxResult, or -1 while running/idle */
+bool        skill_stop_requested(); /*!< last/current run was asked to stop */
 void        skill_stop();           /*!< cooperative: wasm::request_stop() */
 
 /** Block until no skill is running, or until @p timeout_ms elapses.

@@ -15,8 +15,10 @@
 #include "agent/agent_caps.h"
 #include "agent/agent_config.h"
 #include "agent/agent_fs.h"
+#include "agent/intent_cache.h"
 #include "app_claw.h"
 #include "cap_im_local.h"
+#include "claw_agent_mgr.h"
 #include "claw_cap.h"
 #include "claw_memory.h"
 
@@ -68,11 +70,12 @@ esp_err_t restrict_voice_tools(const char *session_id)
 		return ESP_ERR_INVALID_ARG;
 	}
 	/* Session visibility is enforced for execution as well as the LLM tool
-	 * schema. Installed skills are separate capability groups and therefore
-	 * disappear with these five built-ins. PWA sessions are unchanged. */
+	 * schema. Keep the installed-skill catalog available to voice: a motion
+	 * request may resolve to a WASM-provided movement. PWA sessions are
+	 * unchanged. */
 	static constexpr const char *kVoiceGroups[] = {
 		"cap_robot", "cap_display", "cap_music", "cap_self_config",
-		"cap_runtime",
+		"cap_runtime", "cap_mpx_skill",
 	};
 	return claw_cap_set_session_llm_visible_groups(
 		session_id, kVoiceGroups,
@@ -169,6 +172,27 @@ esp_err_t save_config(const app_claw_config_t *config, void *)
 	return err;
 }
 
+void request_completion(const claw_core_completion_summary_t *summary, void *)
+{
+	if (!summary) return;
+	const bool answered = summary->status == CLAW_CORE_RESPONSE_STATUS_OK &&
+		summary->final_text && summary->final_text[0];
+	/* Never learn an action from a turn whose user-facing answer failed. */
+	intent_cache::finish_request(summary->request_id, answered);
+	if (answered || !valid_voice_session_id(summary->session_id)) return;
+
+	/* Core errors do not emit an outbound IM frame. Voice therefore needs this
+	 * terminal path or an empty/error response leaves the user with only a
+	 * development-log step. Keep this natural and non-technical; the agent loop
+	 * already made its one natural-language finalization retry when possible. */
+	const agent::OutboundListenerFn listener =
+		s_outbound_listener.load(std::memory_order_acquire);
+	if (listener) {
+		(void)listener(summary->session_id,
+		               "I couldn't complete that request. Please try again.", false);
+	}
+}
+
 /* The one outbound slot of cap_im_local: every message the agent (or a
  * router rule) sends to any "web" chat lands here. */
 esp_err_t on_outbound(const cap_im_local_message_t *msg, void *)
@@ -247,6 +271,14 @@ esp_err_t start()
 		return err;
 	}
 
+	/* Tool calls are queued during the turn; only its completion tells us
+	 * whether the user asked for one action or an ambiguous sequence. */
+	err = claw_core_add_completion_observer(claw_agent_mgr_get_root_core(),
+	                                        request_completion, nullptr);
+	if (err != ESP_OK) {
+		ESP_LOGW(TAG, "intent-cache completion observer not bound: %s", esp_err_to_name(err));
+	}
+
 	err = cap_im_local_set_outbound_callback(on_outbound, nullptr);
 	if (err != ESP_OK) {
 		ESP_LOGW(TAG, "web channel outbound not bound: %s -- replies will only be logged",
@@ -283,7 +315,9 @@ esp_err_t submit(const char *session_id, const char *text)
 	if (!s_running || agent_config::mode() == agent_config::Mode::Off) {
 		return ESP_ERR_INVALID_STATE;
 	}
-	return cap_im_local_emit_user_message(kChannel, session_id, kSenderId, nullptr, text, nullptr, 0);
+	const std::string prompt = intent_cache::augment_prompt(text);
+	return cap_im_local_emit_user_message(kChannel, session_id, kSenderId, nullptr,
+	                                      prompt.c_str(), nullptr, 0);
 }
 
 esp_err_t submit_voice(const char *session_id, const char *text)
@@ -298,9 +332,23 @@ esp_err_t submit_voice(const char *session_id, const char *text)
 	 * The end marker is consumed by voice_brain and is never spoken. */
 	static constexpr char kVoicePrompt[] =
 		"[Voice mode: answer immediately in one short natural spoken reply. "
+		"After using any tool, always finish with natural user-facing text; "
+		"never return empty content or a development log. "
 		"Do not use tools or multi-step reasoning unless the user explicitly "
-		"requests a physical robot action. Never narrate your thinking or say "
-		"'one moment'. If the user clearly wants to leave or end this voice "
+		"requests a physical robot action. For every named motion or posture, "
+		"first call robot_discover_motion with the requested action unless a "
+		"matching intent-cache invoke is supplied. Turns and proportional "
+		"driving still use robot_move analog fields directly. Act only when "
+		"discovery returns available=true and execute only the selected invoke. "
+		"For related_only or ambiguous results, ask before choosing a motion; "
+		"for unavailable results, say it is unavailable. Never imitate a "
+		"motion with robot_set_config or robot_pose: height 0 is not sit. "
+		"For non-motion installed programs, use mpx_list_skills and its exact "
+		"invoke object; mpx_skill_info reads a full description. Never invent "
+		"a filename such as {action}.wasm. Do not perform or suggest a "
+		"different motion unless the user explicitly asks for alternatives. "
+		"Never narrate your thinking or say 'one moment'. If the user clearly "
+		"wants to leave or end this voice "
 		"conversation, append [[END_VOICE]].]\nUser said: ";
 	const size_t size = strlen(text) + sizeof(kVoicePrompt);
 	char *prompt = static_cast<char *>(malloc(size));

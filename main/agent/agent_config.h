@@ -42,6 +42,12 @@ Mode mode();
  *  agent afterwards, in that order. */
 esp_err_t save_mode(Mode m);
 
+/** Learn successful user phrases to exact robot/skill invocations and supply
+ *  matching hints on later turns. Enabled by default; editable cache data
+ *  lives in /fs/agent/intent_cache.json. */
+bool intent_cache_enabled();
+esp_err_t save_intent_cache_enabled(bool enabled);
+
 /** The owner's own LLM account, as stored. api_key is the real key: never
  *  echo it over HTTP (use key_set/key_hint). */
 struct OwnLlm {
