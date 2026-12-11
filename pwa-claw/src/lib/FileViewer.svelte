@@ -24,7 +24,8 @@
 
   function isWasm(n) { return n.endsWith(".wasm") || n.endsWith(".mpxe"); }
   function isLua(n)  { return n.endsWith(".lua"); }
-  function isAllowed(n) { return isWasm(n) || isLua(n); }
+  function isIntentCache(n) { return currentDir === "/agent" && n === "intent_cache.json"; }
+  function isAllowed(n) { return isWasm(n) || isLua(n) || isIntentCache(n); }
 
   const TEXT_EXTS = [".lua", ".txt", ".md", ".json", ".yaml", ".yml", ".csv", ".log",
                      ".ini", ".cfg", ".conf", ".toml", ".xml", ".html", ".css", ".js"];
@@ -36,6 +37,7 @@
   function kind(n) {
     if (isWasm(n)) return "Motion skill";
     if (isLua(n)) return "Lua script";
+    if (isIntentCache(n)) return "Intent cache";
     return "";
   }
 
@@ -112,8 +114,10 @@
   }
 
   async function saveAndRun() {
-    if (!editor || !(await saveFile())) return;
-    runLua(editor.name);
+    if (!editor) return;
+    const { path, name } = editor;
+    if (!(await saveFile()) || !editor || editor.path !== path) return;
+    runLua(name);
   }
 
   function onEditorKey(e) {
@@ -296,6 +300,7 @@
 
           {#each filteredFiles as f (f.n)}
             {@const ok = isAllowed(f.n)}
+            {@const runnable = isWasm(f.n) || isLua(f.n)}
             {@const text = isText(f.n)}
             <li class="row file" class:dim={!ok && !text} class:busy={busy === f.n}>
               <span class="ico" class:motion={isWasm(f.n)} class:lua={isLua(f.n)} aria-hidden="true">
@@ -318,14 +323,14 @@
               </span>
               {#if ok || text}
                 <span class="acts">
-                  {#if ok}
+                  {#if runnable}
                     <button type="button" class="btn" disabled={busy === f.n} onclick={() => (isLua(f.n) ? runLua(f.n) : runWasm(f.n))} aria-label="Run {f.n}">Run</button>
                   {/if}
                   <span class="links">
                     {#if text}
                       <button type="button" class="link" onclick={() => openFile(f)} aria-label="{f.r ? 'View' : 'Edit'} {f.n}">{f.r ? "View" : "Edit"}</button>
                     {/if}
-                    {#if ok && !f.r}
+                    {#if runnable && !f.r}
                       <button type="button" class="link del" disabled={busy === f.n} onclick={() => delFile(f.n)} aria-label="Delete {f.n}">Delete</button>
                     {/if}
                   </span>

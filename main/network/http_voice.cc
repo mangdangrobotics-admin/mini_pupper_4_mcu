@@ -164,6 +164,9 @@ esp_err_t ai_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "running_mode", mode);     /* applied live: the same */
     cJSON_AddItemToObject(root, "modes", modes_array());
     cJSON_AddBoolToObject(root, "available", voice_glue::available());
+    if (agent::available()) {
+        cJSON_AddBoolToObject(root, "intent_cache", agent_config::intent_cache_enabled());
+    }
 
     cJSON *voice = cJSON_AddObjectToObject(root, "voice");
     cJSON_AddBoolToObject(voice, "available", voice_glue::available());
@@ -228,6 +231,14 @@ esp_err_t ai_post_handler(httpd_req_t *req)
     if (!body) {
         return send_error(req, "400 Bad Request", "invalid JSON body");
     }
+    const cJSON *cache_setting = cJSON_GetObjectItem(body, "intent_cache");
+    if (cache_setting && !cJSON_IsBool(cache_setting)) {
+        cJSON_Delete(body);
+        return send_error(req, "400 Bad Request", "intent_cache must be true or false");
+    }
+    const bool change_cache = cache_setting != nullptr;
+    const bool cache_enabled = cJSON_IsTrue(cache_setting);
+
     agent_config::Mode mode;
     if (!agent_config::parse_mode(body_string(body, "mode"), &mode)) {
         cJSON_Delete(body);
@@ -259,6 +270,9 @@ esp_err_t ai_post_handler(httpd_req_t *req)
             return send_error(req, "500 Internal Server Error", "could not store the LLM account");
         }
     }
+    if (change_cache && agent_config::save_intent_cache_enabled(cache_enabled) != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "could not store the intent-cache setting");
+    }
     if (agent_config::save_mode(mode) != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "could not store the mode");
     }
@@ -274,6 +288,9 @@ esp_err_t ai_post_handler(httpd_req_t *req)
     }
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "mode", agent_config::mode_name(mode));
+    if (agent::available()) {
+        cJSON_AddBoolToObject(root, "intent_cache", agent_config::intent_cache_enabled());
+    }
     cJSON_AddBoolToObject(root, "restarting", false);
     if (voice_err == ESP_ERR_NOT_SUPPORTED) {
         cJSON_AddStringToObject(root, "warning", "no microphone: chat only, no voice");

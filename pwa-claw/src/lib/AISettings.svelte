@@ -76,6 +76,9 @@
   let error = $state("");
   let warning = $state("");
   let restarting = $state(false);
+  let intentCacheSupported = $state(false);
+  let intentCache = $state(true);
+  let savedIntentCache = $state(true);
 
   // /v1/voice (mpx-dog only). null = the robot does not have it.
   let voice = $state(null);
@@ -102,7 +105,8 @@
     (mode !== "own" || (baseUrl.trim().startsWith("http") && model.trim() && (apiKey.trim() || keySet)))
   );
   // Re-saving "own" is allowed (a new key or model); the other two only on a change.
-  let changed = $derived(mode !== savedMode || mode === "own");
+  let changed = $derived(mode !== savedMode || mode === "own" ||
+    (intentCacheSupported && intentCache !== savedIntentCache));
   let providerHost = $derived.by(() => {
     try { return new URL(baseUrl).host || "your provider"; } catch { return "your provider"; }
   });
@@ -135,6 +139,8 @@
       const d = await r.json();
       offered = Array.isArray(d.modes) && d.modes.length ? d.modes : null;
       agentInfo = d.agent && typeof d.agent === "object" ? d.agent : null;
+      intentCacheSupported = typeof d.intent_cache === "boolean";
+      if (intentCacheSupported) intentCache = savedIntentCache = d.intent_cache;
       mode = savedMode = d.mode || "mangdang";
       runningMode = d.running_mode || savedMode;
       const own = d.own || {};
@@ -211,6 +217,7 @@
     warning = "";
     saving = true;
     const body = { mode };
+    if (intentCacheSupported) body.intent_cache = intentCache;
     if (mode === "own") {
       Object.assign(body, {
         backend: preset.backend,
@@ -241,6 +248,8 @@
       }
     } catch (e) {
       error = e.message || "Could not save.";
+      /* Independent settings may have committed before another write failed. */
+      await load();
     }
     saving = false;
   }
@@ -338,6 +347,17 @@
             </div>
           </label>
           <p class="note">The key is saved on the robot and only sent to {providerHost}. The robot never shows it again.</p>
+        </section>
+      {/if}
+
+      {#if intentCacheSupported}
+        <h2 class="section">Learned actions</h2>
+        <section class="voice">
+          <label class="cache-toggle">
+            <input type="checkbox" bind:checked={intentCache} />
+            <span><b>Intent cache</b><small>Learn your phrasing for successful motions and WASM skills, then reuse the exact action.</small></span>
+          </label>
+          <p class="note">Edit or clear learned phrases in Files → agent → intent_cache.json. Disabling stops both learning and lookup; the file stays on the robot.</p>
         </section>
       {/if}
 
@@ -475,6 +495,10 @@
     padding: 16px; border-radius: 22px; background: #fff; border: 1px solid var(--line);
   }
   .voice-line { font-size: 15px; font-weight: 700; }
+  .cache-toggle { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; }
+  .cache-toggle input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--ink); }
+  .cache-toggle span { display: flex; flex-direction: column; gap: 4px; }
+  .cache-toggle small { color: var(--sub); font-size: 13px; line-height: 1.45; }
   .facts {
     display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0;
     background: var(--ground); border-radius: 14px; padding: 10px 12px; font-size: 13px;
