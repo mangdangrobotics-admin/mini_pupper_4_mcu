@@ -43,4 +43,8 @@ std::string list_json();
  *  the tool's text reply. `is_error` (may be null) reports the MCP flag. */
 std::string call(const char *name, const char *arguments_json, bool *is_error);
 
+/** Record terminal state and publish an asynchronous failure to the live PWA
+ * transcript and MCP gateway. Success and user stops are otherwise silent. */
+void notify_skill_result(const char *skill, int result_code);
+
 }  // namespace voice_tools

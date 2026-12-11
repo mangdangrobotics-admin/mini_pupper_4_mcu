@@ -438,6 +438,9 @@ esp_err_t hold(const char *why)
         unlock_hold();
         return ESP_OK;
     }
+    /* Close the race between the first abort and the gateway's post-tool
+     * response: every late TTS start/frame stays suppressed until release. */
+    mpx_voice_stream_set_output_held(true);
     ESP_LOGI(TAG, "voice held for %s (mode %s)", reason,
              agent_config::mode_name(agent_config::mode()));
     if (!s_started) {
@@ -516,6 +519,8 @@ void release(const char *why)
     const bool restore_auto = s_hold_restore_auto;
     const bool restore_wake = s_hold_restore_wake;
     const bool restore_afe = s_hold_restore_afe;
+    /* All audio users have been joined and AFE teardown has completed. */
+    mpx_voice_stream_set_output_held(false);
     s_hold_restore_auto = false;
     s_hold_restore_wake = false;
     s_hold_restore_afe = false;

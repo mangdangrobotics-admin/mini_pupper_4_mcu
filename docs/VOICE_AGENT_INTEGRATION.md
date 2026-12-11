@@ -285,12 +285,12 @@ Missing — this is the whole job:
 3. **No transcript store**, and `broadcast_to_pwa()` only reaches clients bound
    to the same session (`main/network/chat_ws.cc:956`), so a phone showing
    another conversation sees nothing.
-4. **Skill runs disconnect voice.** `mpx_run_skill`
-   (`main/agent/robot_tools.cc:453`) → `network::skill_start()` →
-   `voice_glue::hold("skill")` (`main/network/http_server.cc:389`) closes the
-   WebSocket and aborts playback. A voice turn that moves the robot would kill
-   its own TTS path, then block up to 90 s (`robot_tools.cc:485`) against the
-   gateway's 90 s speak deadline.
+4. **Skill runs hold audio input.** `mpx_run_skill` →
+   `network::skill_start()` → `voice_glue::hold("skill")` pauses wake/audio and
+   playback while keeping the MCP link available. The run tool returns
+   immediately with `status:"running"`; it must not block until a long dance
+   finishes because the gateway's shorter tool deadline otherwise causes a
+   false apology while the robot is still moving.
 
 ---
 
@@ -468,9 +468,10 @@ not. Change:
   paused (the front end is down anyway), so a held robot cannot hear.
 - Add `voice_glue::hold_audio_only()` or an argument so the Pi-takeover path
   (which wants the socket gone) keeps its current behaviour.
-- The agent's `mpx_run_skill` result may then be spoken. If the skill itself
-  needs the microphone (`mpx_mic_start`), voice stays held and the reply is
-  logged `spoken:false` with a spoken apology if the socket is still up.
+- The agent's immediate `mpx_run_skill` result (`running`, not finished or
+  failed) may then be spoken. `mpx_skill_status` reports later completion.
+  If the skill itself needs the microphone (`mpx_mic_start`), voice stays held
+  and the reply is logged `spoken:false` if playback is unavailable.
 
 Acceptance: "sit down" over voice → pose changes, agent reply is spoken, socket
 stays up, `GET /v1/voice` reports `held:true` during the run and `false` after.

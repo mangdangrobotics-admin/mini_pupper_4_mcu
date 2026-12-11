@@ -129,7 +129,9 @@ static volatile uint32_t s_stop_reply_generation;
 static volatile bool s_reply_active;     /* TTS started; remains set until queued audio drains */
 static volatile bool s_stop_pending;     /* a "tts stop" arrived; close once the queue drains */
 static SemaphoreHandle_t s_talk_done;
+static SemaphoreHandle_t s_talk_stop_lock; /* one waiter consumes the done token */
 static SemaphoreHandle_t s_playback_lock; /* abort vs held-frame decode/output */
+static volatile bool s_output_held;       /* skill/policy owns audio output */
 static uint32_t s_listen_counter;
 static volatile uint32_t s_talk_listen_id;
 
@@ -160,8 +162,13 @@ esp_err_t mpx_voice_stream_init(void)
         s_rx_queue = NULL;
         return ESP_ERR_NO_MEM;
     }
+    s_talk_stop_lock = xSemaphoreCreateMutex();
     s_playback_lock = xSemaphoreCreateMutex();
-    if (!s_playback_lock) {
+    if (!s_talk_stop_lock || !s_playback_lock) {
+        if (s_talk_stop_lock) vSemaphoreDelete(s_talk_stop_lock);
+        if (s_playback_lock) vSemaphoreDelete(s_playback_lock);
+        s_talk_stop_lock = NULL;
+        s_playback_lock = NULL;
         vSemaphoreDelete(s_talk_done);
         vQueueDeleteWithCaps(s_rx_queue);
         s_talk_done = NULL;
@@ -180,9 +187,11 @@ esp_err_t mpx_voice_stream_init(void)
     }
     if (ok != pdPASS) {
         vSemaphoreDelete(s_playback_lock);
+        vSemaphoreDelete(s_talk_stop_lock);
         vSemaphoreDelete(s_talk_done);
         vQueueDeleteWithCaps(s_rx_queue);
         s_playback_lock = NULL;
+        s_talk_stop_lock = NULL;
         s_talk_done = NULL;
         s_rx_queue = NULL;
         return ESP_ERR_NO_MEM;
@@ -204,7 +213,8 @@ void mpx_voice_stream_rx_frame(const uint8_t *data, size_t len)
      * downlink is an old-reply tail and would feed the open microphone.
      * Processed barge-in capture is deliberately full duplex: AFE receives
      * the electrical playback reference and must keep hearing this reply. */
-    if (s_drop_reply || (s_talk_active && !s_server_turn && !s_talk_barge)) {
+    if (s_output_held || s_drop_reply ||
+        (s_talk_active && !s_server_turn && !s_talk_barge)) {
         return;
     }
     uint8_t *copy = malloc(len);
@@ -230,6 +240,14 @@ void mpx_voice_stream_on_tts_start(bool explicit_start)
 {
     if (s_playback_lock) {
         xSemaphoreTake(s_playback_lock, portMAX_DELAY);
+    }
+    /* A response may arrive after hold() aborted the previous reply but
+     * before AFE teardown. Never let that late response reopen playback. */
+    if (s_output_held) {
+        s_reply_active = false;
+        s_drop_reply = true;
+        if (s_playback_lock) xSemaphoreGive(s_playback_lock);
+        return;
     }
     /* sentence_start messages belong to the current reply. An explicit start,
      * or the first sentence after idle/abort, establishes a new generation. */
@@ -341,6 +359,19 @@ uint32_t mpx_voice_stream_tts_stop_count(void)
     return s_tts_stops;
 }
 
+void mpx_voice_stream_set_output_held(bool held)
+{
+    if (held) {
+        s_output_held = true;
+        mpx_voice_stream_abort_playback();
+    } else {
+        if (s_playback_lock) xSemaphoreTake(s_playback_lock, portMAX_DELAY);
+        s_output_held = false;
+        s_drop_reply = false;
+        if (s_playback_lock) xSemaphoreGive(s_playback_lock);
+    }
+}
+
 void mpx_voice_stream_abort_playback(void)
 {
     if (!s_rx_queue) {
@@ -411,6 +442,11 @@ static void playback_task(void *arg)
             continue;
         }
 
+        if (s_output_held) {
+            free(frame.data);
+            continue;
+        }
+
         if (!frame.data) {
             if (s_playback_lock) {
                 xSemaphoreTake(s_playback_lock, portMAX_DELAY);
@@ -458,7 +494,7 @@ static void playback_task(void *arg)
         if (s_playback_lock) {
             xSemaphoreTake(s_playback_lock, portMAX_DELAY);
         }
-        if (frame.generation != s_playback_generation || s_drop_reply) {
+        if (s_output_held || frame.generation != s_playback_generation || s_drop_reply) {
             /* abort_playback() ran before dequeue or while this frame was
              * prebuffering. The ingress generation tag closes the race where
              * a new reply clears s_drop_reply before this old frame is held. */
@@ -984,21 +1020,29 @@ esp_err_t mpx_voice_talk_use_phone(void)
 
 esp_err_t mpx_voice_talk_wait(uint32_t timeout_ms)
 {
+    /* A wait must not steal the completion token from a concurrent stop. */
+    if (s_talk_stop_lock) xSemaphoreTake(s_talk_stop_lock, portMAX_DELAY);
     if (!s_talk_active || !s_talk_done) {
+        if (s_talk_stop_lock) xSemaphoreGive(s_talk_stop_lock);
         return ESP_OK;
     }
     if (xSemaphoreTake(s_talk_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        if (s_talk_stop_lock) xSemaphoreGive(s_talk_stop_lock);
         return ESP_ERR_TIMEOUT;
     }
-    /* Put it back for anyone else waiting (mpx_voice_talk_stop() takes it
-     * too); the next talk_start clears it. */
+    /* Keep the token available for another serialized waiter. */
     (void)xSemaphoreGive(s_talk_done);
+    if (s_talk_stop_lock) xSemaphoreGive(s_talk_stop_lock);
     return ESP_OK;
 }
 
 void mpx_voice_talk_stop(void)
 {
+    /* auto_stop() and its auto task can stop the same talk concurrently.
+     * Serialize them: only one waiter may consume the binary done token. */
+    if (s_talk_stop_lock) xSemaphoreTake(s_talk_stop_lock, portMAX_DELAY);
     if (!s_talk_active) {
+        if (s_talk_stop_lock) xSemaphoreGive(s_talk_stop_lock);
         return;
     }
     s_talk_stop_requested = true;
@@ -1008,6 +1052,7 @@ void mpx_voice_talk_stop(void)
     if (xSemaphoreTake(s_talk_done, pdMS_TO_TICKS(2000)) != pdTRUE) {
         ESP_LOGW(TAG, "talk task did not confirm stop within 2s");
     }
+    if (s_talk_stop_lock) xSemaphoreGive(s_talk_stop_lock);
 }
 
 bool mpx_voice_talk_active(void)

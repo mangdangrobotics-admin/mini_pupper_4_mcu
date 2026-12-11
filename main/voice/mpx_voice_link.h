@@ -256,6 +256,11 @@ bool mpx_voice_stream_is_playing(void);
  * telling the server -- this only silences the speaker on this end. */
 void mpx_voice_stream_abort_playback(void);
 
+/* Hold output across an entire skill/policy teardown. While held, late TTS
+ * starts and audio frames are discarded instead of reopening the speaker.
+ * The PWA still receives transcript text from the WebSocket control path. */
+void mpx_voice_stream_set_output_held(bool held);
+
 /* ── MCP bridge hook (Phase 3) ─────────────────────────────────────────────
  *
  * This component knows the xiaozhi wire format -- {"type":"mcp","payload":

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "cJSON.h"
 #include "esp_app_desc.h"
@@ -23,9 +24,11 @@
 #include "freertos/idf_additions.h"
 #include "sdkconfig.h"
 
+#include "agent/intent_cache.h"
 #include "agent/robot_tools.h"
 #include "mpx_voice_link.h"
 #include "network/chat_ws.h"
+#include "network/http_server.h"
 
 static const char *TAG = "voice_tools";
 
@@ -64,6 +67,101 @@ constexpr int    kInboxDepth    = 8;
 constexpr int    kTaskStack     = 8192;    /* PSRAM: NVS writes are safe from it with XIP on */
 constexpr int    kTaskPrio      = 4;
 constexpr const char *kProtocolVersion = "2024-11-05";
+
+const char *str(const cJSON *obj, const char *key);
+
+/* The MCP gateway does not expose the transcript to the device. Correlate a
+ * confirmed discovery with its exact next execution so the same cache used
+ * by the on-device brain can still learn remote voice usage. */
+std::string s_discovery_phrase;
+std::string s_discovery_tool;
+cJSON *s_discovery_args = nullptr;
+std::string s_running_alias_phrase;
+std::string s_running_alias_tool;
+std::string s_running_alias_skill;
+cJSON *s_running_alias_args = nullptr;
+SemaphoreHandle_t s_learning_lock = xSemaphoreCreateMutex();
+struct LearningLock {
+    bool held = s_learning_lock && xSemaphoreTake(s_learning_lock, portMAX_DELAY) == pdTRUE;
+    ~LearningLock() { if (held) xSemaphoreGive(s_learning_lock); }
+};
+
+void clear_discovery()
+{
+    LearningLock lock;
+    s_discovery_phrase.clear();
+    s_discovery_tool.clear();
+    cJSON_Delete(s_discovery_args);
+    s_discovery_args = nullptr;
+}
+
+void note_discovery(const cJSON *arguments, const Reply &reply)
+{
+    clear_discovery();
+    cJSON *result = cJSON_Parse(reply.text.c_str());
+    if (!result || !cJSON_IsTrue(cJSON_GetObjectItem(result, "available"))) {
+        cJSON_Delete(result);
+        return;
+    }
+    const cJSON *match = nullptr;
+    cJSON_ArrayForEach(match, cJSON_GetObjectItem(result, "matches")) {
+        if (cJSON_IsTrue(cJSON_GetObjectItem(match, "selected"))) break;
+    }
+    const cJSON *invoke = match ? cJSON_GetObjectItem(match, "invoke") : nullptr;
+    const char *tool = str(invoke, "tool");
+    const char *query = str(arguments, "query");
+    if (query && invoke && tool &&
+        (std::strcmp(tool, "robot_move") == 0 || std::strcmp(tool, "mpx_run_skill") == 0)) {
+        LearningLock lock;
+        s_discovery_args = cJSON_Duplicate(invoke, true);
+        cJSON_DeleteItemFromObject(s_discovery_args, "tool");
+        s_discovery_phrase = query;
+        s_discovery_tool = tool;
+    }
+    cJSON_Delete(result);
+}
+
+void learn_discovery(const Tool &tool, const cJSON *arguments, const Reply &reply)
+{
+    cJSON *result = cJSON_Parse(reply.text.c_str());
+    const bool ok = cJSON_IsTrue(cJSON_GetObjectItem(result, "ok"));
+    const bool asynchronous = ok && cJSON_IsFalse(cJSON_GetObjectItem(result, "finished"));
+    const char *status = str(result, "status");
+    const char *resolved_skill = str(result, "skill");
+    std::string immediate_phrase;
+    cJSON *immediate_args = nullptr;
+    {
+        LearningLock lock;
+        if (s_discovery_phrase.empty()) {
+            cJSON_Delete(result);
+            return;
+        }
+        const bool expected = std::strcmp(tool.name, s_discovery_tool.c_str()) == 0 &&
+                              cJSON_Compare(s_discovery_args, arguments, true);
+        if (expected && asynchronous && status && std::strcmp(status, "running") == 0 &&
+            resolved_skill) {
+            cJSON_Delete(s_running_alias_args);
+            s_running_alias_args = cJSON_Duplicate(arguments, true);
+            s_running_alias_phrase = s_discovery_phrase;
+            s_running_alias_tool = tool.name;
+            s_running_alias_skill = resolved_skill;
+        } else if (expected && !asynchronous) {
+            immediate_phrase = s_discovery_phrase;
+            immediate_args = cJSON_Duplicate(arguments, true);
+        }
+        s_discovery_phrase.clear();
+        s_discovery_tool.clear();
+        cJSON_Delete(s_discovery_args);
+        s_discovery_args = nullptr;
+    }
+    cJSON_Delete(result);
+    /* Filesystem learning never runs while the cross-task state lock is held. */
+    if (!immediate_phrase.empty()) {
+        intent_cache::learn_direct(immediate_phrase.c_str(), tool.name, immediate_args,
+                                   reply.text.c_str());
+    }
+    cJSON_Delete(immediate_args);
+}
 
 const char *str(const cJSON *obj, const char *key)
 {
@@ -140,7 +238,7 @@ cJSON *handle_tools_list(const cJSON *id, const cJSON *params)
             started = std::strcmp(t.name, start) == 0;
             if (!started) continue;
         }
-        cJSON *tool = robot_tools::descriptor(t);
+        cJSON *tool = robot_tools::descriptor(t, true);
         char *one = cJSON_PrintUnformatted(tool);
         const size_t len = one ? std::strlen(one) + 1 : 0;
         cJSON_free(one);
@@ -170,6 +268,15 @@ cJSON *handle_tools_call(const cJSON *id, const cJSON *params)
     ESP_LOGI(TAG, "tools/call %s", tool->name);
     broadcast_tool_activity("start", tool->name, arguments, nullptr);
     const Reply r = robot_tools::run(*tool, arguments);
+    if (std::strcmp(tool->name, "robot_discover_motion") == 0) {
+        note_discovery(arguments, r);
+    } else if (std::strcmp(tool->name, "robot_move") == 0 ||
+               std::strcmp(tool->name, "mpx_run_skill") == 0) {
+        learn_discovery(*tool, arguments, r);
+    } else {
+        /* Discovery must be followed immediately by its exact execution. */
+        clear_discovery();
+    }
     broadcast_tool_activity("finish", tool->name, nullptr, &r);
 
     cJSON *resp = rpc_reply(id);
@@ -294,9 +401,78 @@ std::string list_json()
     size_t count = 0;
     const Tool *table = robot_tools::all(&count);
     for (size_t k = 0; k < count; k++) {
-        cJSON_AddItemToArray(arr, robot_tools::descriptor(table[k]));
+        cJSON_AddItemToArray(arr, robot_tools::descriptor(table[k], true));
     }
     return print_and_free(arr);
+}
+
+void notify_skill_result(const char *skill, int result_code)
+{
+    if (!skill || !skill[0]) return;
+    const bool stopped = network::skill_stop_requested();
+    std::string learned_phrase;
+    std::string learned_tool;
+    cJSON *learned_args = nullptr;
+    {
+        LearningLock lock;
+        if (s_running_alias_skill == skill) {
+            learned_phrase = std::move(s_running_alias_phrase);
+            learned_tool = std::move(s_running_alias_tool);
+            learned_args = s_running_alias_args;
+            s_running_alias_args = nullptr;
+            s_running_alias_skill.clear();
+            s_running_alias_phrase.clear();
+            s_running_alias_tool.clear();
+        }
+    }
+    if (!learned_phrase.empty()) {
+        if (result_code == 0 && !stopped) {
+            intent_cache::learn_direct(learned_phrase.c_str(), learned_tool.c_str(),
+                                       learned_args,
+                                       "{\"ok\":true,\"status\":\"succeeded\",\"finished\":true}");
+        }
+        cJSON_Delete(learned_args);
+    }
+    /* Cancellation is an expected terminal state, not a failure to announce. */
+    if (result_code == 0 || stopped) return;
+    const std::string text = result_code == 2
+        ? std::string("The ") + skill + " skill could not start."
+        : std::string("The ") + skill + " skill stopped with an error.";
+
+    cJSON *live = cJSON_CreateObject();
+    if (live) {
+        cJSON_AddStringToObject(live, "type", "voice_live");
+        cJSON_AddStringToObject(live, "role", "assistant");
+        cJSON_AddStringToObject(live, "text", text.c_str());
+        char *json = cJSON_PrintUnformatted(live);
+        if (json) {
+            network::broadcast_voice_to_pwa(json);
+            cJSON_free(json);
+        }
+        cJSON_Delete(live);
+    }
+
+    /* MCP notification for the server-owned model loop. It must turn this
+     * into a short user-facing correction; firmware cannot force remote TTS. */
+    cJSON *notice = cJSON_CreateObject();
+    if (!notice) return;
+    cJSON_AddStringToObject(notice, "jsonrpc", "2.0");
+    cJSON_AddStringToObject(notice, "method", "notifications/robot/skill_finished");
+    cJSON *params = cJSON_AddObjectToObject(notice, "params");
+    cJSON_AddStringToObject(params, "skill", skill);
+    cJSON_AddStringToObject(params, "status", "failed");
+    cJSON_AddNumberToObject(params, "result_code", result_code);
+    cJSON_AddBoolToObject(params, "requires_user_response", true);
+    cJSON_AddStringToObject(params, "user_response", text.c_str());
+    char *json = cJSON_PrintUnformatted(notice);
+    if (json) {
+        const esp_err_t err = send_envelope(json);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "skill failure notification failed: %s", esp_err_to_name(err));
+        }
+        cJSON_free(json);
+    }
+    cJSON_Delete(notice);
 }
 
 std::string call(const char *name, const char *arguments_json, bool *is_error)
