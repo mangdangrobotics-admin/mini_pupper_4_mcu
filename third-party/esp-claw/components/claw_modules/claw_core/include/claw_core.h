@@ -175,6 +175,8 @@ typedef struct {
     uint32_t request_id;
     const char *session_id;            /* may be NULL */
     const char *final_text;            /* may be NULL or empty */
+    claw_core_response_status_t status;
+    const char *error_message;         /* terminal error, when status is ERROR */
     const char *context_providers_csv; /* providers that injected non-empty content */
     const char *tool_calls_csv;        /* tool calls invoked across all rounds */
 } claw_core_completion_summary_t;

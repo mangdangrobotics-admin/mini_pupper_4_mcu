@@ -731,7 +731,8 @@ static void claw_agent_mgr_completion_observer(const claw_core_completion_summar
                        "<subagent_completed agent_id=\"%s\" request_id=\"%" PRIu32 "\">\n%s\n</subagent_completed>",
                        agent->agent_id,
                        summary->request_id,
-                       summary->final_text ? summary->final_text : "");
+                       summary->final_text && summary->final_text[0] ? summary->final_text :
+                           (summary->error_message ? summary->error_message : "request failed"));
     if (written < 0) {
         return;
     }
@@ -753,8 +754,12 @@ static void claw_agent_mgr_completion_observer(const claw_core_completion_summar
         claw_agent_mgr_unlock();
         return;
     }
-    agent->status = CLAW_AGENT_MGR_STATUS_IDLE;
+    agent->status = summary->status == CLAW_CORE_RESPONSE_STATUS_OK ?
+        CLAW_AGENT_MGR_STATUS_IDLE : CLAW_AGENT_MGR_STATUS_ERROR;
     agent->last_request_id = summary->request_id;
+    snprintf(agent->last_error, sizeof(agent->last_error), "%s",
+             summary->status == CLAW_CORE_RESPONSE_STATUS_OK ? "" :
+                 (summary->error_message ? summary->error_message : "request failed"));
     root = claw_agent_mgr_find_locked(CLAW_AGENT_MGR_ROOT_AGENT_ID);
     if (root && root->core) {
         request.request_id = claw_agent_mgr_next_request_id_locked();

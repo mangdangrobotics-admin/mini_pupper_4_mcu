@@ -117,6 +117,7 @@ void claw_core_agent_loop_task(void *arg)
         char obs_tool_calls_csv[CLAW_CORE_OBS_CSV_MAX] = {0};
         bool original_user_persisted = false;
         bool inject_active_user = true;
+        bool final_response_retry = false;
 
         if (xQueueReceive(core->request_queue, &request, portMAX_DELAY) != pdTRUE) {
             continue;
@@ -281,6 +282,12 @@ void claw_core_agent_loop_task(void *arg)
                 response.view.error_message = claw_utils_string_dup(esp_err_to_name(err));
                 goto finish_request;
             }
+            if (final_response_retry) {
+                /* The only recovery round is for natural-language finalization;
+                 * offering tools again can reproduce the empty tool-loop reply. */
+                free(tools_json);
+                tools_json = NULL;
+            }
 
             claw_core_control_set_phase(core, CLAW_CORE_AGENT_LOOP_PHASE_BEFORE_LLM_HTTP);
             {
@@ -309,6 +316,31 @@ void claw_core_agent_loop_task(void *arg)
                                               &response.view.error_message);
             if (err != ESP_OK) {
                 bool drained = false;
+                const bool empty_after_tools = iteration > 0 && !final_response_retry &&
+                    response.view.error_message &&
+                    (strstr(response.view.error_message, "empty text response") ||
+                     strstr(response.view.error_message, "empty response"));
+
+                if (empty_after_tools) {
+                    /* Some compatible gateways occasionally end a tool turn with
+                     * empty assistant content. Retry once without tools so the
+                     * model can still give a natural answer instead of silence. */
+                    free(response.view.error_message);
+                    response.view.error_message = NULL;
+                    err = claw_core_append_user_message(
+                        runtime_messages,
+                        "The previous assistant response was empty after tool use. "
+                        "Now answer the original user request directly in natural language. "
+                        "Give a concise user-facing outcome, not a development log. Do not "
+                        "mention tools, JSON, internal steps, or this retry. If the requested "
+                        "action is unavailable or failed, say so plainly and do not claim success.");
+                    if (err != ESP_OK) {
+                        response.view.error_message = claw_utils_string_dup(esp_err_to_name(err));
+                        goto finish_request;
+                    }
+                    final_response_retry = true;
+                    continue;
+                }
 
                 if (claw_core_control_take_user_interrupt_http_abort(core, request.view.request_id)) {
                     free(response.view.error_message);
@@ -427,19 +459,6 @@ void claw_core_agent_loop_task(void *arg)
             claw_core_log_context_persist_failure(&request.view,
                                                   "persist_context_final",
                                                   persist_err);
-            if (core->completion_observer_count > 0) {
-                claw_core_completion_summary_t summary = {
-                    .request_id = request.view.request_id,
-                    .session_id = request.view.session_id,
-                    .final_text = response.view.text,
-                    .context_providers_csv = obs_providers_csv,
-                    .tool_calls_csv = obs_tool_calls_csv,
-                };
-                for (size_t i = 0; i < core->completion_observer_count; i++) {
-                    core->completion_observers[i].fn(&summary,
-                                                     core->completion_observers[i].user_ctx);
-                }
-            }
         } else if (!response.view.error_message) {
             response.view.error_message = claw_utils_string_dup(esp_err_to_name(err));
         }
@@ -487,6 +506,24 @@ finish_request:
                                                           persist_err);
                     free(failure_trace);
                 }
+            }
+        }
+        /* Observers are terminal notifications, including transport/parser and
+         * iteration failures. Consumers such as voice must not wait for an
+         * outbound text frame that a failed response will never produce. */
+        if (core->completion_observer_count > 0) {
+            claw_core_completion_summary_t summary = {
+                .request_id = request.view.request_id,
+                .session_id = request.view.session_id,
+                .final_text = response.view.text,
+                .status = response.view.status,
+                .error_message = response.view.error_message,
+                .context_providers_csv = obs_providers_csv,
+                .tool_calls_csv = obs_tool_calls_csv,
+            };
+            for (size_t i = 0; i < core->completion_observer_count; i++) {
+                core->completion_observers[i].fn(&summary,
+                                                 core->completion_observers[i].user_ctx);
             }
         }
         claw_core_publish_out_message_if_requested(&request, &response);
