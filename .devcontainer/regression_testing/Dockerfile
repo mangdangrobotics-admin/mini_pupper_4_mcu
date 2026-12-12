@@ -6,7 +6,7 @@ ENV LANG=C.UTF-8
 
 # ── System packages ──────────────────────────────────────────────
 RUN apt-get update -y && apt-get install -y \
-    cmake dfu-util libssl-dev udev nodejs npm vim \
+    dfu-util libssl-dev udev nodejs npm vim \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Shell config ────────────────────────────────────────────────
